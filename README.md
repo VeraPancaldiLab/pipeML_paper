@@ -47,11 +47,11 @@ For more information about how R-environments work, visit the main page of the t
 
 ## R package
 
-The pipeML R package and tutorials can be found at: https://github.com/VeraPancaldiLab/multideconv
+The pipeML R package and tutorials can be found at: https://github.com/VeraPancaldiLab/pipeML
 
 ## Contributing
 
-If you are interested or have questions about the analysis done in this project, we invite you to open an issue in https://github.com/VeraPancaldiLab/multideconv_paper/issues or contact Marcelo Hurtado (marcelo.hurtado@inserm.fr) for more information.
+If you are interested or have questions about the analysis done in this project, we invite you to open an issue in https://github.com/VeraPancaldiLab/pipeML_paper/issues or contact Marcelo Hurtado (marcelo.hurtado@inserm.fr) for more information.
 
 ## Acknowledgements
 
