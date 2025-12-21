@@ -1,0 +1,66 @@
+---
+title: "Sample_dependent_features"
+author: "Marcelo Hurtado"
+date: "2025-12-21"
+output: html_document
+---
+
+```{r}
+library(pipeML)
+library(CellTFusion)
+```
+
+Load data
+```{r}
+counts = read.delim("~/Documents/multideconv_paper/input/Gide_log2TPM.txt", row.names = 1)
+deconv = read.csv("Results/Deconvolution_Gide.csv", row.names = 1)
+```
+
+Calculate sample dependent features
+```{r}
+features_all = multideconv::compute.deconvolution.analysis(deconv)[[1]]
+
+### Divided dataset and then merge
+deconv_1 = deconv[1:37,]
+deconv_2 = deconv[38:73,]
+
+features_1 = multideconv::compute.deconvolution.analysis(deconv_1)[[1]]
+features_2 = multideconv::compute.deconvolution.analysis(deconv_2)[[1]]
+
+common_features <- intersect(colnames(features_1), colnames(features_2))
+features_joined = rbind(features_1[,common_features], features_2[,common_features])
+
+common_features <- intersect(colnames(features_all), colnames(features_joined))
+features_all = features_all[,common_features]
+features_joined = features_joined[,common_features]
+```
+
+Plot differences
+```{r}
+x <- as.vector(as.matrix(features_all))
+y <- as.vector(as.matrix(features_joined))
+
+df_plot <- df_plot %>%
+  mutate(
+    mean_value = (all_data + split_data)/2,
+    diff = split_data - all_data
+  )
+
+ggplot(df_plot, aes(x = mean_value, y = diff)) +
+  geom_point(alpha = 0.6, size = 1.5, color = "steelblue") +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "red") +
+  theme_classic() +
+  labs(
+    x = "Average of full & split data",
+    y = "Difference (split - full)",
+    title = "Bland-Altman Plot: Highlighting deviations"
+  )
+```
+
+```{r}
+result <- evaluate_sample_dependency(counts, compute.TFs.activity)
+
+print(result$fraction_changed)
+print(result$mean_abs_diff)
+```
+

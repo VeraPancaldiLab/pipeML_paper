@@ -1,0 +1,206 @@
+---
+title: "Benchmark"
+author: "Marcelo Hurtado"
+date: "2025-12-20"
+output: html_document
+---
+
+```{r}
+library(pipeML)
+library(caret)
+```
+
+Load data
+```{r}
+counts = read.delim("~/Documents/multideconv_paper/input/Gide_log2TPM.txt", row.names = 1)
+coldata = read.csv("~/Documents/multideconv_paper/input/Clinical_Gide.csv", row.names = 1)
+```
+
+Features calculation
+```{r}
+# deconv = multideconv::compute.deconvolution(counts, normalized = F, 
+#                                             credentials.mail = "marcelo.hurtado@inserm.fr", 
+#                                             doParallel = T, workers = 3,
+#                                             credentials.token = "734212f6ad77fc4eea2bdb502792f294", file_name = "Gide")
+deconv = read.csv("Results/Deconvolution_Gide.csv", row.names = 1)
+```
+
+pipeML
+```{r}
+res_deconv <- compute_features.training.ML(features_train = deconv, 
+                                          target_var = coldata$Response,
+                                          task_type = "classification",
+                                          trait.positive = "R",
+                                          metric = "AUROC",
+                                          stack = FALSE,
+                                          k_folds = 5,
+                                          n_rep = 20,
+                                          LODO = FALSE,
+                                          batch_id = NULL,
+                                          file_name = "Gide_deconv",
+                                          ncores = 4,
+                                          return = FALSE)
+
+results_pipeml = cbind(res_deconv$AUROC_median, res_deconv$AUPRC_median %>% dplyr::select(-model))
+```
+
+autoML h2o
+```{r}
+library(h2o)
+library(dplyr)
+library(ggplot2)
+
+h2o.init()
+
+#--------------------------------------------------
+# Data
+#--------------------------------------------------
+deconv$target <- as.factor(coldata$Response)
+features <- setdiff(colnames(deconv), "target")
+data_h2o <- as.h2o(deconv)
+
+#--------------------------------------------------
+# Parameters
+#--------------------------------------------------
+n_repeats <- 20
+n_folds <- 5
+
+all_results <- list()
+
+for (i in seq_len(n_repeats)) {
+
+  aml <- h2o.automl(
+    x = features,
+    y = "target",
+    training_frame = data_h2o,
+    nfolds = n_folds,
+    balance_classes = TRUE,
+    sort_metric = "AUC",
+    seed = i,
+    max_runtime_secs = 60
+  )
+
+  lb <- aml@leaderboard
+  model_ids <- as.vector(lb$model_id)
+
+  repeat_results <- lapply(model_ids, function(mid) {
+
+    model <- h2o.getModel(mid)
+    perf  <- h2o.performance(model, xval = TRUE)
+
+    data.frame(
+      repeat_id = i,
+      model_id  = mid,
+      algo      = model@algorithm,
+      AUROC     = h2o.auc(perf),
+      AUPRC     = h2o.aucpr(perf)
+    )
+  })
+
+  all_results[[i]] <- do.call(rbind, repeat_results)
+}
+
+results_df <- do.call(rbind, all_results)
+
+results_df_common <- results_df %>%
+  mutate(
+    algo_common = case_when(
+      algo == "drf"      ~ "RF",
+      algo == "xgboost"  ~ "XGboost",
+      algo == "glm"      ~ "GLM",
+      TRUE               ~ NA_character_
+    )
+  ) %>%
+  filter(!is.na(algo_common))
+
+best_model_per_repeat <- results_df_common %>%
+  group_by(repeat_id, algo_common) %>%
+  slice_max(order_by = AUROC, n = 1, with_ties = FALSE) %>%
+  ungroup()
+```
+
+Processing results
+```{r}
+automl_summary <- best_model_per_repeat %>%
+  group_by(algo_common) %>%
+  summarise(
+    Mean_AUROC = median(AUROC, na.rm = TRUE),
+    MAD_AUROC  = mad(AUROC, na.rm = TRUE),
+    Mean_AUPRC = median(AUPRC, na.rm = TRUE),
+    MAD_AUPRC  = mad(AUPRC, na.rm = TRUE)
+  ) %>%
+  rename(model = algo_common) %>%
+  mutate(method = "H2O AutoML")
+
+pipeml_summary <- results_pipeml %>%
+  filter(model %in% c("GLMNET", "RF", "XGboost")) %>%
+  mutate(
+    model = case_when(
+      model == "GLMNET"  ~ "GLM",
+      model == "RF"      ~ "RF",
+      model == "XGboost" ~ "XGboost",
+      TRUE               ~ model
+    ),
+    method = "pipeML"
+  )
+
+```
+
+Add python results
+```{r}
+python_summary <- read.csv("sklearn_models_summary.csv") %>%
+  rename(
+    model = model,
+    Mean_AUROC = median_AUROC,
+    MAD_AUROC  = MAD_AUROC,
+    Mean_AUPRC = median_AUPRC,
+    MAD_AUPRC  = MAD_AUPRC
+  ) %>%
+  mutate(method = "scikit-learn")
+```
+
+Plot comparison
+```{r}
+comparison_df <- bind_rows(
+  automl_summary,
+  pipeml_summary,
+  python_summary
+)
+
+#-------------------------------
+# Plot AUROC
+#-------------------------------
+ggplot(comparison_df,
+       aes(x = model, y = Mean_AUROC, fill = method)) +
+  geom_col(position = position_dodge(width = 0.7), width = 0.6) +
+  geom_errorbar(aes(ymin = Mean_AUROC - MAD_AUROC,
+                    ymax = Mean_AUROC + MAD_AUROC),
+                position = position_dodge(width = 0.7),
+                width = 0.2) +
+  theme_bw() +
+  labs(
+    title = "Comparison of common ML models: AUROC",
+    x = "Model family",
+    y = "Median AUROC ± MAD",
+    fill = "Framework"
+  )
+
+#-------------------------------
+# Plot AUPRC
+#-------------------------------
+ggplot(comparison_df,
+       aes(x = model, y = Mean_AUPRC, fill = method)) +
+  geom_col(position = position_dodge(width = 0.7), width = 0.6) +
+  geom_errorbar(aes(ymin = Mean_AUPRC - MAD_AUPRC,
+                    ymax = Mean_AUPRC + MAD_AUPRC),
+                position = position_dodge(width = 0.7),
+                width = 0.2) +
+  theme_bw() +
+  labs(
+    title = "Comparison of common ML models: AUPRC",
+    x = "Model family",
+    y = "Median AUPRC ± MAD",
+    fill = "Framework"
+  )
+```
+
