@@ -1,0 +1,159 @@
+---
+title: "Use_case"
+author: "Marcelo Hurtado"
+date: "2025-12-20"
+output: html_document
+---
+
+```{r}
+source("~/Documents/pipeML/R/machine_learning.R")
+library(caret)
+library(dplyr)
+library(doParallel)
+source("src/utils.R")
+```
+
+Load data
+```{r}
+load("../input/dataInput_Melanoma.RData")
+```
+
+pipeML without custom fold (standard)
+```{r}
+prediction_standard = list()
+i = 1
+for (cohort in unique(traitData$Cohort)) {
+  # Test cohort
+  traitData_test = traitData %>%
+    filter(Cohort == cohort)
+  counts_test = counts[,colnames(counts)%in%rownames(traitData_test)]
+
+  # Train cohort
+  traitData_train = traitData %>%
+    filter(Cohort != cohort)
+  counts_train = counts[,colnames(counts)%in%rownames(traitData_train)]
+
+  pca_result <- pca_from_counts(t(counts_train), n_pc=10)
+  pca_df = pca_result$pcs
+
+  res_standardCV <- compute_features.training.ML(features_train = pca_df, 
+                                              target_var = traitData_train$Response,
+                                              task_type = "classification",
+                                              trait.positive = "R",
+                                              metric = "AUROC",
+                                              k_folds = 5,
+                                              n_rep = 10,
+                                              LODO = TRUE,
+                                              batch_var = "Cohort",
+                                              file_name = "Standard_melanoma",
+                                              ncores = 4,
+                                              return = FALSE)
+
+  #### ML predicting
+
+  #### Testing set
+  testing_set <- as.data.frame(as.matrix(t(counts_test)) %*% pca_result$pca$rotation)
+
+  #### Predicting
+  pred = pipeML::compute_prediction(res_standardCV, testing_set, traitData_test[,"Response"], trait.positive = "R",
+                                    stack = F, maximize = "Accuracy", return = F)
+
+  ### Save results
+  prediction_standard[[i]] = pred
+  names(prediction_standard)[i] = cohort
+  i = i + 1
+
+}
+```
+
+pipeML with custom fold (custom CV)
+```{r}
+prediction_custom = list()
+i = 1
+for (cohort in unique(traitData$Cohort)) {
+  # Test cohort
+  traitData_test = traitData %>%
+    filter(Cohort == cohort)
+  counts_test = counts[,colnames(counts)%in%rownames(traitData_test)]
+
+  # Train cohort
+  traitData_train = traitData %>%
+    filter(Cohort != cohort)
+  counts_train = counts[,colnames(counts)%in%rownames(traitData_train)]
+
+  res_customCV <- compute_features.training.ML(features_train = t(counts_train), 
+                                                target_var = traitData_train$Response,
+                                                task_type = "classification",
+                                                trait.positive = "R",
+                                                metric = "AUROC",
+                                                k_folds = 5,
+                                                n_rep = 10,
+                                                LODO = TRUE,
+                                                batch_var = "Cohort",
+                                                file_name = "Custom_melanoma",
+                                                ncores = 4,
+                                                return = FALSE,
+                                                fold_construction_fun = prepare_PCA_folds,
+                                                fold_construction_args_fixed = list(n_pc = 10))
+
+  #### ML predicting
+
+  #### Testing set
+  testing_set <- as.data.frame(as.matrix(t(counts_test)) %*% res_customCV$Custom_output$pca$rotation)
+
+  #### Predicting
+  pred = pipeML::compute_prediction(res_customCV, testing_set, traitData_test[,"Response"], trait.positive = "R",
+                                    stack = F, maximize = "Accuracy", return = F)
+
+  ### Save results
+  prediction_custom[[i]] = pred
+  names(prediction_custom)[i] = cohort
+  i = i + 1
+
+}
+```
+
+Plot results
+```{r}
+library(dplyr)
+library(ggplot2)
+
+# Helper function to extract AUROC/AUPRC
+extract_perf <- function(pred_list, method_name) {
+  do.call(rbind, lapply(names(pred_list), function(cohort) {
+    data.frame(
+      Cohort = cohort,
+      AUROC  = pred_list[[cohort]]$AUC$AUROC,
+      AUPRC  = pred_list[[cohort]]$AUC$AUPRC,
+      Method = method_name
+    )
+  }))
+}
+
+perf_standard <- extract_perf(prediction_standard, "Standard CV")
+perf_custom   <- extract_perf(prediction_custom, "Custom CV (Leak-free)")
+
+perf_all <- rbind(perf_standard, perf_custom)
+perf_all$Cohort <- factor(perf_all$Cohort)
+
+ggplot(perf_all, aes(x = Cohort, y = AUROC, fill = Method)) +
+  geom_bar(stat = "identity", position = position_dodge(width = 0.7)) +
+  ylim(0, 1) +
+  labs(
+    title = "LODO Performance Comparison Across Melanoma Cohorts",
+    subtitle = "Standard vs Leak-free PCA pipeline",
+    y = "AUROC",
+    x = "Held-out Cohort"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    legend.position = "top"
+  )
+```
+
+Save results
+```{r}
+save(prediction_standard, prediction_custom, file = "../output/Usecase_Predictions_LODO.RData")
+```
+

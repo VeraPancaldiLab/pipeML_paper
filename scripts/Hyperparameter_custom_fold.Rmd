@@ -1,0 +1,144 @@
+---
+title: "Hyperparameter_custom_fold"
+author: "Marcelo Hurtado"
+date: "2025-12-25"
+output: html_document
+---
+
+Load library
+```{r}
+#library(pipeML)
+source("~/Documents/pipeML/R/machine_learning.R")
+library(caret)
+library(dplyr)
+library(doParallel)
+#library(CellTFusion)
+source("~/Documents/CellTFusion/R/CellTFusion.R")
+```
+
+Load data
+```{r}
+lnames = load("~/Documents/CellTFusion_paper/input/Melanoma/Input/dataInput_Melanoma.RData")
+universe = read.csv("Results/TF_target_collection.csv", row.names = 1)
+paths = read.csv("Results/Pathways_collection_PROGENy.csv", row.names = 1)
+```
+
+Set params configuration
+```{r}
+custom_grid <- expand.grid(
+  min_targets_size = c(5, 10, 20),
+  minMod  = c(5, 10, 20),
+  corr_mod = c(0.7),
+  corr = c(0.7, 0.8),
+  high_corr_groups = c(0.8)
+)
+```
+
+Training with different hyperparams configurations
+```{r}
+results_grid <- vector("list", nrow(custom_grid))
+
+for (i in seq_len(nrow(custom_grid))) {
+
+  params_i <- custom_grid[i, ]
+
+  res_i <- compute_features.training.ML(
+    features_train = t(counts),
+    target_var = traitData$Response,
+    task_type = "classification",
+    trait.positive = "NR",
+    metric = "AUROC",
+    stack = FALSE,
+    k_folds = 5,
+    n_rep = 2,
+    ncores = 2,
+    LODO = TRUE,
+    batch_var = traitData$Cohort,
+    file_name = paste0("Melanoma_grid_", i),
+    return = TRUE,
+    fold_construction_fun = prepare_CellTFusion_folds,
+    fold_construction_args_fixed = list(
+      deconv = deconv_mat,
+      universe = universe,
+      paths = paths,
+      ncores = 2,
+      normalized = FALSE,
+      coldata = traitData,
+      batch = TRUE,
+      batch_id = "Cohort",
+
+      ## ---- parameters from grid ----
+      min_targets_size  = params_i$min_targets_size,
+      minMod            = params_i$minMod,
+      corr_mod          = params_i$corr_mod,
+      corr              = params_i$corr,
+      high_corr_groups  = params_i$high_corr_groups
+    )
+  )
+
+  results_grid[[i]] <- list(
+    params = params_i,
+    result = res_i
+  )
+}
+```
+
+Process results
+```{r}
+library(purrr)
+library(dplyr)
+library(tibble)
+
+df_grid_perf <- imap_dfr(results_grid, function(x, i) {
+
+  params <- x$params
+  auroc_tbl <- x$result$AUROC_median
+
+  tibble(
+    run_id = i,
+
+    # ---- performance aggregated across ML models ----
+    AUROC = median(auroc_tbl$Mean_AUROC, na.rm = TRUE),
+
+    # ---- hyperparameters ----
+    min_targets_size = params$min_targets_size,
+    minMod           = params$minMod,
+    corr_mod         = params$corr_mod,
+    corr             = params$corr,
+    high_corr_groups = params$high_corr_groups
+  )
+})
+
+df_grid_perf <- df_grid_perf %>%
+  dplyr::mutate(
+    config_id = run_id
+  )
+```
+
+Plot results
+```{r}
+ggplot(df_grid_perf, aes(x = config_id, y = AUROC, group = 1)) +
+  geom_line(color = "red", linewidth = 0.8) +
+  geom_point(size = 2.5, alpha = 0.85) +
+  geom_hline(
+    yintercept = median(df_grid_perf$AUROC),
+    linetype = "dashed",
+    color = "grey40"
+  ) +
+  scale_y_continuous(
+    limits = c(0.5, 0.7),
+    breaks = seq(0, 1, by = 0.1)
+  ) +
+  labs(
+    x = "Hyperparameter configuration",
+    y = "Median AUROC",
+    title = "Model performance across custom-fold hyperparameters"
+  ) +
+  theme_classic(base_size = 14) +
+  theme(
+    axis.text.x  = element_blank(),
+    axis.ticks.x = element_blank(),
+    plot.title   = element_text(face = "bold")
+  )
+```
+

@@ -759,3 +759,76 @@ evaluate_sample_dependency <- function(df, custom_function, split_n = 5, toleran
     diff_matrix = diff_matrix
   )
 }
+
+pca_from_counts <- function(counts_matrix, n_pc = 10) {
+  
+  # Transpose: samples as rows, genes as columns (not necessary)
+  counts_t <- counts_matrix
+  
+  # Perform PCA
+  pca_res <- prcomp(counts_t, center = TRUE, scale. = FALSE)
+  
+  # Extract top n_pc principal components
+  pc_df <- as.data.frame(pca_res$x[, 1:n_pc])
+  
+  return(list(pcs = pc_df, pca = pca_res))
+}
+
+prepare_PCA_folds <- function(data, folds = NULL, n_pc = 10, bestune = NULL) {
+
+  if (!is.null(bestune)) {
+    # Compute PCA on full dataset
+    obs_train <- data$target
+    data$target <- NULL
+    
+    pca_result <- pca_from_counts(data, n_pc)
+    train_cell_data_final = pca_result$pcs
+    train_cell_data_final$target <- obs_train
+    
+    custom_output = pca_result
+    
+    return(list(train_cell_data_final, custom_output, bestune))
+    
+  } else {
+    # Fold-based PCA computation
+    processed_folds <- list()
+    
+    for (i in seq_along(folds)) {
+      train_idx <- folds[[i]]
+      test_idx  <- setdiff(seq_len(nrow(data)), train_idx)
+      
+      # Subset counts for train and test
+      train_data <- data[train_idx, , drop = FALSE]
+      obs_train <- train_data$target
+      train_data$target <- NULL
+      
+      # Compute SD features on train
+      pca_result <- pca_from_counts(train_data, n_pc)
+      train_sd = pca_result$pcs
+      train_sd$target <- obs_train  # add target
+      
+      test_data  <- data[test_idx, , drop = FALSE]
+      obs_test <- test_data$target
+      test_data$target <- NULL
+      
+      test_sd <- as.data.frame(as.matrix(test_data) %*% pca_result$pca$rotation)
+      
+      # Save processed fold
+      processed_folds[[i]] <- list(
+        train_data = train_sd,
+        test_data  = test_sd,
+        obs_test   = obs_test,
+        rowIndex   = test_idx,
+        fold_name  = names(folds)[i]
+      )
+    }
+    
+    ### Save folds
+    for (i in seq_along(processed_folds)) {
+      filename = file.path("Results", paste0("fold_", names(folds)[i], ".rds"))
+      saveRDS(processed_folds[[i]], file = filename)
+    }
+    
+    return(processed_folds)
+  }
+}

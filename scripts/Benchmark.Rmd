@@ -5,43 +5,48 @@ date: "2025-12-20"
 output: html_document
 ---
 
+Load libraries
 ```{r}
-library(pipeML)
+source("~/Documents/pipeML/R/machine_learning.R")
 library(caret)
 ```
 
-Load data
+Load example data
 ```{r}
-counts = read.delim("~/Documents/multideconv_paper/input/Gide_log2TPM.txt", row.names = 1)
-coldata = read.csv("~/Documents/multideconv_paper/input/Clinical_Gide.csv", row.names = 1)
+library(caret)
+library(pROC)
+library(dplyr)
+library(mlbench)
+
+data(Sonar)
+
+df <- Sonar
+df$target <- ifelse(df$Class == "M", 1, 0)
+df$Class <- NULL
+
+X = df %>% dplyr::select(-target)
+y = df$target
 ```
 
-Features calculation
+Save data for python test
 ```{r}
-# deconv = multideconv::compute.deconvolution(counts, normalized = F, 
-#                                             credentials.mail = "marcelo.hurtado@inserm.fr", 
-#                                             doParallel = T, workers = 3,
-#                                             credentials.token = "734212f6ad77fc4eea2bdb502792f294", file_name = "Gide")
-deconv = read.csv("Results/Deconvolution_Gide.csv", row.names = 1)
+write.csv(df, file = "Example_data.csv", row.names = F)
 ```
 
 pipeML
 ```{r}
-res_deconv <- compute_features.training.ML(features_train = deconv, 
-                                          target_var = coldata$Response,
+res_pipeML <- compute_features.training.ML(features_train = X, 
+                                          target_var = y,
                                           task_type = "classification",
-                                          trait.positive = "R",
+                                          trait.positive = "1",
                                           metric = "AUROC",
-                                          stack = FALSE,
                                           k_folds = 5,
-                                          n_rep = 20,
-                                          LODO = FALSE,
-                                          batch_id = NULL,
-                                          file_name = "Gide_deconv",
+                                          n_rep = 10,
+                                          file_name = "pipeML",
                                           ncores = 4,
-                                          return = FALSE)
+                                          return = TRUE)
 
-results_pipeml = cbind(res_deconv$AUROC_median, res_deconv$AUPRC_median %>% dplyr::select(-model))
+results_pipeml = cbind(res_pipeML$AUROC_median, res_pipeML$AUPRC_median %>% dplyr::select(-model))
 ```
 
 autoML h2o
@@ -55,14 +60,14 @@ h2o.init()
 #--------------------------------------------------
 # Data
 #--------------------------------------------------
-deconv$target <- as.factor(coldata$Response)
-features <- setdiff(colnames(deconv), "target")
-data_h2o <- as.h2o(deconv)
+X$target <- as.factor(y)
+features <- setdiff(colnames(X), "target")
+data_h2o <- as.h2o(X)
 
 #--------------------------------------------------
 # Parameters
 #--------------------------------------------------
-n_repeats <- 20
+n_repeats <- 10
 n_folds <- 5
 
 all_results <- list()
