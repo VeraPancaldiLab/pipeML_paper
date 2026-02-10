@@ -153,7 +153,7 @@ pipeml_summary <- results_pipeml %>%
 
 Add python results
 ```{r}
-python_summary <- read.csv("sklearn_models_summary.csv") %>%
+python_summary <- read.csv("../output/sklearn_models_summary.csv") %>%
   rename(
     model = model,
     Mean_AUROC = median_AUROC,
