@@ -212,6 +212,7 @@ prepare_TFs_folds <- function(data, folds = NULL, bestune = NULL, ncores = NULL,
       stop("Either 'target' or both 'time_var' and 'event_var' must be provided.")
     }
     
+    ############# MISSING TO PUT THE PARAMETERS
     train_processed_final <- CellTFusion::compute.TFs.activity(t(data), universe = tfs.universe) ################################ User can change this part
     colnames(train_processed_final) <- gsub("[- +]", ".", colnames(train_processed_final)) ## Just to change special characters (ignore in other cases)
     
@@ -760,7 +761,26 @@ evaluate_sample_dependency <- function(df, custom_function, split_n = 5, toleran
   )
 }
 
-pca_from_counts <- function(counts_matrix, n_pc = 10) {
+pca_from_counts <- function(counts_matrix, n_pc = 10, min_var = NULL, top_var_genes = NULL) {
+  
+  # Remove genes with zero variance
+  gene_var <- apply(counts_matrix, 2, var)
+  
+  if (!is.null(min_var)) {
+    keep <- gene_var > min_var
+    counts_matrix <- counts_matrix[, keep, drop = FALSE]
+    gene_var <- gene_var[keep]
+  }
+  
+  # Select top variable genes
+  if (!is.null(top_var_genes)) {
+    ord <- order(gene_var, decreasing = TRUE)
+    top_var_genes <- min(top_var_genes, length(ord))
+
+    if(top_var_genes != 0){
+       counts_matrix <- counts_matrix[,ord[seq_len(top_var_genes)], drop = FALSE]
+    }
+  }
   
   # Transpose: samples as rows, genes as columns (not necessary)
   counts_t <- counts_matrix
@@ -774,14 +794,15 @@ pca_from_counts <- function(counts_matrix, n_pc = 10) {
   return(list(pcs = pc_df, pca = pca_res))
 }
 
-prepare_PCA_folds <- function(data, folds = NULL, n_pc = 10, bestune = NULL) {
+prepare_PCA_folds <- function(data, folds = NULL, n_pc = 10, min_var = NULL,
+                              top_var_genes = NULL, bestune = NULL) {
 
   if (!is.null(bestune)) {
     # Compute PCA on full dataset
     obs_train <- data$target
     data$target <- NULL
     
-    pca_result <- pca_from_counts(data, n_pc)
+    pca_result <- pca_from_counts(data, n_pc, min_var = min_var, top_var_genes = top_var_genes)
     train_cell_data_final = pca_result$pcs
     train_cell_data_final$target <- obs_train
     
@@ -803,7 +824,7 @@ prepare_PCA_folds <- function(data, folds = NULL, n_pc = 10, bestune = NULL) {
       train_data$target <- NULL
       
       # Compute SD features on train
-      pca_result <- pca_from_counts(train_data, n_pc)
+      pca_result <- pca_from_counts(train_data, n_pc, min_var, top_var_genes)
       train_sd = pca_result$pcs
       train_sd$target <- obs_train  # add target
       
@@ -811,6 +832,7 @@ prepare_PCA_folds <- function(data, folds = NULL, n_pc = 10, bestune = NULL) {
       obs_test <- test_data$target
       test_data$target <- NULL
       
+      test_data = test_data[,colnames(test_data) %in% rownames(pca_result$pca$rotation)]
       test_sd <- as.data.frame(as.matrix(test_data) %*% pca_result$pca$rotation)
       
       # Save processed fold

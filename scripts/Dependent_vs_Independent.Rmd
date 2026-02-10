@@ -1,0 +1,235 @@
+---
+title: "Dependent_vs_Independent"
+author: "Marcelo Hurtado"
+date: "2026-02-09"
+output: html_document
+---
+
+```{r}
+source("~/Documents/pipeML/R/machine_learning.R")
+library(caret)
+library(dplyr)
+library(doParallel)
+source("src/utils.R")
+```
+
+Load data
+```{r}
+load("../input/dataInput_Melanoma.RData")
+```
+
+```{r}
+prepare_HVG_features <- function(expr, n_genes = 1000){
+
+  gene_var <- apply(expr, 2, var)
+
+  top_genes <- names(sort(gene_var, decreasing = TRUE))[seq_len(n_genes)]
+
+  features <- expr[, top_genes, drop = FALSE]
+
+  return(list(result = features, hvg = top_genes))
+}
+
+rank_based_features <- function(expr) {
+
+  # rows = samples
+  # columns = genes
+
+  # Ensure data frame
+  expr <- as.data.frame(expr)
+
+  # Global gene averages (depends on all samples)
+  gene_means <- colMeans(expr, na.rm = TRUE)
+
+  # Weight expression by global averages
+  weighted_expr <- sweep(expr, 2, gene_means, FUN = "*")
+
+  # Rank genes within each sample
+  ranked_expr <- t(apply(weighted_expr, 1, function(x) rank(-x)))
+
+  ranked_expr <- as.data.frame(ranked_expr)
+  colnames(ranked_expr) <- colnames(expr)
+  rownames(ranked_expr) <- rownames(expr)
+
+  return(ranked_expr)
+
+}
+```
+
+Analyze only variable genes
+```{r}
+res = prepare_HVG_features(t(counts))
+counts = res$result
+```
+
+Compute features
+```{r}
+sample_dependent = rank_based_features(counts)
+```
+
+```{r}
+prepare_ranking_folds <- function(data, folds = NULL, bestune = NULL) {
+  # data: data.frame with independent features + target column named 'target'
+  # folds: list of train indices for CV
+  # n_clusters: number of most variable genes (reused for ranking)
+  # bestune: if provided, compute SD features on full dataset only
+  
+  if (!is.null(bestune)) {
+    # Compute SD features on full dataset
+    obs_train <- data$target
+    data$target <- NULL
+    
+    # ---- rank-based SD features (global) ----
+    train_cell_data_final = rank_based_features(data)
+    train_cell_data_final$target <- obs_train
+    
+    custom_output = NULL
+    
+    return(list(train_cell_data_final, custom_output, bestune))
+    
+  } else {
+    # Original fold-based computation
+    processed_folds <- list()
+    
+    for (i in seq_along(folds)) {
+      train_idx <- folds[[i]]
+      test_idx  <- setdiff(seq_len(nrow(data)), train_idx)
+      
+      ## Subset train and test
+      train_data <- data[train_idx, , drop = FALSE]
+      obs_train <- train_data$target
+      train_data$target <- NULL
+      
+      # ---- rank-based SD features (train) ----
+      train_sd = rank_based_features(train_data)
+      train_sd$target <- obs_train  # add target
+      
+      # ---- apply same gene set + ranks to test ----
+      test_data <- data[test_idx, , drop = FALSE]
+      obs_test <- test_data$target
+      test_data$target <- NULL
+      
+      test_sd = rank_based_features(test_data)
+
+      processed_folds[[i]] <- list(
+        train_data = train_sd,
+        test_data  = test_sd,
+        obs_test   = obs_test,
+        rowIndex   = test_idx,
+        fold_name  = names(folds)[i]
+      )
+    }
+    
+    ### Save folds
+    for (i in seq_along(processed_folds)) {
+      filename = file.path("Results", paste0("fold_", names(folds)[i], ".rds"))
+      saveRDS(processed_folds[[i]], file = filename)
+    }
+    
+    return(processed_folds)
+  }
+}
+
+```
+
+ML training 
+
+pipeML without custom fold (standard CV) - Sample independent features
+```{r}
+res_independent <- compute_features.training.ML(features_train = counts, 
+                                                target_var = traitData$Response,
+                                                task_type = "classification",
+                                                trait.positive = "R",
+                                                metric = "AUROC",
+                                                k_folds = 5,
+                                                n_rep = 10,
+                                                file_name = "CV_independent",
+                                                ncores = 4,
+                                                return = TRUE)
+```
+
+pipeML without custom fold (standard CV) - Sample dependent features
+```{r}
+res_standardCV <- compute_features.training.ML(features_train = sample_dependent, 
+                                            target_var = traitData$Response,
+                                            task_type = "classification",
+                                            trait.positive = "R",
+                                            metric = "AUROC",
+                                            k_folds = 5,
+                                            n_rep = 10,
+                                            file_name = "CV_dependent_standard",
+                                            ncores = 4,
+                                            return = TRUE)
+```
+
+pipeML with custom fold (custom CV)
+```{r}
+res_customCV <- compute_features.training.ML(features_train = counts, 
+                                              target_var = traitData$Response,
+                                              task_type = "classification",
+                                              trait.positive = "R",
+                                              metric = "AUROC",
+                                              k_folds = 5,
+                                              n_rep = 10,
+                                              file_name = "CV_dependent_custom",
+                                              ncores = 4,
+                                              return = TRUE,
+                                              fold_construction_fun = prepare_ranking_folds)
+```
+
+Plot results
+```{r}
+library(dplyr)
+library(ggplot2)
+
+independent <- res_independent$AUROC_median %>%
+  mutate(CV = "Independent - CV standard")
+
+dependent_standard <- res_standardCV$AUROC_median %>%
+  mutate(CV = "Dependent - CV standard")
+
+dependent_custom <- res_customCV$AUROC_median %>%
+  mutate(CV = "Dependent - CV custom")
+
+df_plot <- bind_rows(independent, dependent_standard, dependent_custom) 
+
+model_order <- independent %>%
+  arrange(desc(Mean_AUROC)) %>%
+  pull(model)
+
+df_plot$model <- factor(df_plot$model, levels = model_order) 
+  
+df_plot = df_plot %>%
+  dplyr::filter(is.na(model) == F)
+
+ggplot(df_plot, aes(x = model, y = Mean_AUROC, color = CV)) +
+  geom_point(
+    position = position_dodge(width = 0.6),
+    size = 3
+  ) +
+  geom_errorbar(
+    aes(
+      ymin = Mean_AUROC - MAD_AUROC,
+      ymax = Mean_AUROC + MAD_AUROC
+    ),
+    width = 0.2,
+    position = position_dodge(width = 0.6),
+    alpha = 0.8
+  ) +
+  coord_flip() +
+  labs(
+    #title = "Median AUROC comparison: Standard vs Custom CV",
+    #subtitle = "Error bars represent MAD across folds",
+    x = "ML models",
+    y = "Median AUROC",
+    color = "Features type - CV strategy"
+  ) +
+  theme_minimal(base_size = 13)
+
+```
+
+Save results
+```{r}
+save(res_independent, res_standardCV, res_customCV, file = "Results_dependent_independent.RData")
+```
+
