@@ -63,8 +63,8 @@ for (cohort in unique(traitData$Cohort)) {
       task_type      = "classification",
       trait.positive = "R",
       metric         = "AUROC",
-      k_folds        = 2,
-      n_rep          = 1,
+      k_folds        = 5,
+      n_rep          = 10,
       LODO           = TRUE,
       batch_var      = "Cohort",
       file_name      = paste0("Standard_melanoma_", cohort, "_", feat_name),
@@ -155,8 +155,8 @@ for (cohort in unique(traitData$Cohort)) {
       task_type      = "classification",
       trait.positive = "R",
       metric         = "AUROC",
-      k_folds        = 2,
-      n_rep          = 1,
+      k_folds        = 5,
+      n_rep          = 10,
       LODO           = TRUE,
       batch_var      = "Cohort",
       file_name      = paste0("Custom_melanoma_", cohort, "_", feat_name),
@@ -222,8 +222,8 @@ extract_perf <- function(pred_list, method_name) {
     data.frame(
       Cohort     = cohort,
       FeatureSet = feature,
-      AUROC      = pred_list[[nm]]$AUC$AUROC,
-      AUPRC      = pred_list[[nm]]$AUC$AUPRC,
+      AUROC      = pred_list[[nm]]$AUC$AUROC$mean,
+      AUPRC      = pred_list[[nm]]$AUC$AUPRC$mean,
       Method     = method_name
     )
   }))

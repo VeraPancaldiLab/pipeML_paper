@@ -250,7 +250,6 @@ ggplot(summary_df, aes(x = CV, y = Median_AUROC, fill = CV)) +
   theme(legend.position = "none")
 
 ```
-
 Save results
 ```{r}
 save(res_naiveCV, res_customCV, file = "../output/Example_data_analysis.RData")
