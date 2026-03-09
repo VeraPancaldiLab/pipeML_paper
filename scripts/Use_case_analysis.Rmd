@@ -16,116 +16,215 @@ source("src/utils.R")
 Load data
 ```{r}
 load("../input/dataInput_Melanoma.RData")
+counts = select_top_variable_genes(counts, 5000)
 ```
 
 pipeML without custom fold (standard)
 ```{r}
 prediction_standard = list()
+training_standard = list()
 i = 1
 for (cohort in unique(traitData$Cohort)) {
-  # Test cohort
-  traitData_test = traitData %>%
-    filter(Cohort == cohort)
-  counts_test = counts[,colnames(counts)%in%rownames(traitData_test)]
 
-  # Train cohort
-  traitData_train = traitData %>%
-    filter(Cohort != cohort)
-  counts_train = counts[,colnames(counts)%in%rownames(traitData_train)]
+  # ---- Test cohort ----
+  traitData_test  <- traitData %>% dplyr::filter(Cohort == cohort)
+  counts_test     <- counts[, colnames(counts) %in% rownames(traitData_test)]
 
-  pca_result <- pca_from_counts(t(counts_train), n_pc=10)
-  pca_df = pca_result$pcs
+  # ---- Train cohort ----
+  traitData_train <- traitData %>% dplyr::filter(Cohort != cohort)
+  counts_train    <- counts[, colnames(counts) %in% rownames(traitData_train)]
 
-  res_standardCV <- compute_features.training.ML(features_train = pca_df, 
-                                              target_var = traitData_train$Response,
-                                              task_type = "classification",
-                                              trait.positive = "R",
-                                              metric = "AUROC",
-                                              k_folds = 5,
-                                              n_rep = 10,
-                                              LODO = TRUE,
-                                              batch_var = "Cohort",
-                                              file_name = "Standard_melanoma",
-                                              ncores = 4,
-                                              return = FALSE)
+  # ---- Feature extraction (training) ----
+  gsva_train  <- compute_gsva_features(counts_train)
 
-  #### ML predicting
+  kmed_train  <- compute_kmedoids_features(counts_train, k = 50)
+  kmed_feat_train <- kmed_train$features
 
-  #### Testing set
-  testing_set <- as.data.frame(as.matrix(t(counts_test)) %*% pca_result$pca$rotation)
+  wgcna_train <- compute_wgcna_features(counts_train)
+  wgcna_feat_train <- wgcna_train$features
 
-  #### Predicting
-  pred = pipeML::compute_prediction(res_standardCV, testing_set, traitData_test[,"Response"], trait.positive = "R",
-                                    stack = F, maximize = "Accuracy", return = F)
+  feature_sets <- list(
+    GSVA     = gsva_train,
+    KMedoids = kmed_feat_train,
+    WGCNA    = wgcna_feat_train
+  )
 
-  ### Save results
-  prediction_standard[[i]] = pred
-  names(prediction_standard)[i] = cohort
+  # ---- Loop over feature sets ----
+  for (feat_name in names(feature_sets)) {
+
+    set.seed(123) ## To ensure same samples folds 
+    
+    train_features <- feature_sets[[feat_name]]
+
+    # ---- Train ML model ----
+    res_standardCV <- compute_features.training.ML(
+      features_train = train_features,
+      target_var     = traitData_train$Response,
+      task_type      = "classification",
+      trait.positive = "R",
+      metric         = "AUROC",
+      k_folds        = 2,
+      n_rep          = 1,
+      LODO           = TRUE,
+      batch_var      = "Cohort",
+      file_name      = paste0("Standard_melanoma_", cohort, "_", feat_name),
+      ncores         = 4,
+      return         = TRUE
+    )
+
+    # ---- Compute test features (projection) ----
+    test_features <- switch(
+      feat_name,
+
+      GSVA = compute_gsva_features(counts_test),
+
+      KMedoids = compute_kmedoids_features(
+        counts_test,
+        clusters = kmed_train$clusters
+      )$features,
+
+      WGCNA = compute_wgcna_features(
+        counts_test,
+        modules = wgcna_train$modules
+      )$features
+    )
+
+    # ---- Predict on test set ----
+    pred <- pipeML::compute_prediction(
+      res_standardCV,
+      test_features,
+      traitData_test[,"Response"],
+      trait.positive = "R",
+      stack = FALSE,
+      maximize = "Accuracy",
+      return = FALSE
+    )
+
+    # ---- Save results ----
+    prediction_standard[[paste0(cohort, "_", feat_name)]] <- pred
+    training_standard[[paste0(cohort, "_", feat_name)]] <- res_standardCV
+  }
+
   i = i + 1
-
 }
 ```
 
 pipeML with custom fold (custom CV)
 ```{r}
 prediction_custom = list()
+training_custom = list()
 i = 1
 for (cohort in unique(traitData$Cohort)) {
-  # Test cohort
-  traitData_test = traitData %>%
-    filter(Cohort == cohort)
-  counts_test = counts[,colnames(counts)%in%rownames(traitData_test)]
+  
+  # ---- Test cohort ----
+  traitData_test  <- traitData %>% dplyr::filter(Cohort == cohort)
+  counts_test     <- counts[, colnames(counts) %in% rownames(traitData_test)]
 
-  # Train cohort
-  traitData_train = traitData %>%
-    filter(Cohort != cohort)
-  counts_train = counts[,colnames(counts)%in%rownames(traitData_train)]
+  # ---- Train cohort ----
+  traitData_train <- traitData %>% dplyr::filter(Cohort != cohort)
+  counts_train    <- counts[, colnames(counts) %in% rownames(traitData_train)]
 
-  res_customCV <- compute_features.training.ML(features_train = t(counts_train), 
-                                                target_var = traitData_train$Response,
-                                                task_type = "classification",
-                                                trait.positive = "R",
-                                                metric = "AUROC",
-                                                k_folds = 5,
-                                                n_rep = 10,
-                                                LODO = TRUE,
-                                                batch_var = "Cohort",
-                                                file_name = "Custom_melanoma",
-                                                ncores = 4,
-                                                return = FALSE,
-                                                fold_construction_fun = prepare_PCA_folds,
-                                                fold_construction_args_fixed = list(n_pc = 10))
+  # Features sets
+  feature_sets <- c("GSVA", "KMedoids", "WGCNA")
+  
+  # ---- Loop over feature sets ----
+  for (feat_name in feature_sets) {
 
-  #### ML predicting
+    set.seed(123) ## To ensure same samples folds 
+    
+    # ---- Select fold construction function ----
+    fold_fun = switch(
+      feat_name,
+      GSVA     = prepare_GSVA_folds,
+      KMedoids = prepare_KMedoids_folds,
+      WGCNA    = prepare_WGCNA_folds
+    )
+    
+    # ---- Fixed parameters ----
+    fold_args = switch(
+      feat_name,
+      GSVA     = list(),
+      KMedoids = list(k=50),
+      WGCNA    = list(power = 6)
+    )
+    
+    # ---- Train ML model ----
+    res_customCV <- compute_features.training.ML(
+      features_train = t(counts_train),
+      target_var     = traitData_train$Response,
+      task_type      = "classification",
+      trait.positive = "R",
+      metric         = "AUROC",
+      k_folds        = 2,
+      n_rep          = 1,
+      LODO           = TRUE,
+      batch_var      = "Cohort",
+      file_name      = paste0("Custom_melanoma_", cohort, "_", feat_name),
+      ncores         = 4,
+      return         = TRUE,
+      fold_construction_fun = fold_fun,
+      fold_construction_args_fixed = fold_args
+    )
+  
+    # ---- Compute test features (projection) ----
+    test_features <- switch(
+      feat_name,
 
-  #### Testing set
-  testing_set <- as.data.frame(as.matrix(t(counts_test)) %*% res_customCV$Custom_output$pca$rotation)
+      GSVA = compute_gsva_features(counts_test),
 
-  #### Predicting
-  pred = pipeML::compute_prediction(res_customCV, testing_set, traitData_test[,"Response"], trait.positive = "R",
-                                    stack = F, maximize = "Accuracy", return = F)
+      KMedoids = compute_kmedoids_features(
+        counts_test,
+        clusters = res_customCV$Custom_output$clusters
+      )$features,
 
-  ### Save results
-  prediction_custom[[i]] = pred
-  names(prediction_custom)[i] = cohort
+      WGCNA = compute_wgcna_features(
+        counts_test,
+        modules = res_customCV$Custom_output$modules
+      )$features
+    )
+
+    # ---- Predict on test set ----
+    pred <- pipeML::compute_prediction(
+      res_customCV,
+      test_features,
+      traitData_test[,"Response"],
+      trait.positive = "R",
+      stack = FALSE,
+      maximize = "Accuracy",
+      return = FALSE
+    )
+    
+    # ---- Save results ----
+    prediction_custom[[paste0(cohort, "_", feat_name)]] <- pred
+    training_custom[[paste0(cohort, "_", feat_name)]] <- res_customCV
+  }
+
   i = i + 1
 
 }
 ```
 
-Plot results
+Plot prediction performance per feature test
 ```{r}
 library(dplyr)
 library(ggplot2)
 
 # Helper function to extract AUROC/AUPRC
 extract_perf <- function(pred_list, method_name) {
-  do.call(rbind, lapply(names(pred_list), function(cohort) {
+
+  do.call(rbind, lapply(names(pred_list), function(nm) {
+
+    parts <- strsplit(nm, "_")[[1]]
+
+    cohort  <- parts[1]
+    feature <- parts[2]
+
     data.frame(
-      Cohort = cohort,
-      AUROC  = pred_list[[cohort]]$AUC$AUROC,
-      AUPRC  = pred_list[[cohort]]$AUC$AUPRC,
-      Method = method_name
+      Cohort     = cohort,
+      FeatureSet = feature,
+      AUROC      = pred_list[[nm]]$AUC$AUROC,
+      AUPRC      = pred_list[[nm]]$AUC$AUPRC,
+      Method     = method_name
     )
   }))
 }
@@ -134,26 +233,168 @@ perf_standard <- extract_perf(prediction_standard, "Standard CV")
 perf_custom   <- extract_perf(prediction_custom, "Custom CV (Leak-free)")
 
 perf_all <- rbind(perf_standard, perf_custom)
+
 perf_all$Cohort <- factor(perf_all$Cohort)
+perf_all$FeatureSet <- factor(perf_all$FeatureSet,
+                              levels = c("GSVA","KMedoids","WGCNA"))
 
-ggplot(perf_all, aes(x = Cohort, y = AUROC, fill = Method)) +
-  geom_bar(stat = "identity", position = position_dodge(width = 0.7)) +
-  ylim(0, 1) +
-  labs(
-    title = "LODO Performance Comparison Across Melanoma Cohorts",
-    subtitle = "Standard vs Leak-free PCA pipeline",
-    y = "AUROC",
-    x = "Held-out Cohort"
-  ) +
-  theme_minimal(base_size = 13) +
-  theme(
-    axis.text.x = element_text(angle = 45, hjust = 1),
-    legend.position = "top"
-  )
+plot_feature <- function(feature_name){
+
+  df <- perf_all %>% dplyr::filter(FeatureSet == feature_name)
+
+  ggplot(df, aes(x = Cohort, y = AUROC, fill = Method)) +
+    geom_bar(stat = "identity",
+             position = position_dodge(width = 0.7)) +
+    ylim(0,1) +
+    labs(
+      title = paste("LODO Performance –", feature_name),
+      y = "AUROC",
+      x = "Held-out Cohort"
+    ) +
+    theme_minimal(base_size = 13) +
+    theme(
+      axis.text.x = element_text(angle = 45, hjust = 1),
+      legend.position = "top"
+    )
+}
+
+plot_gsva     <- plot_feature("GSVA")
+plot_kmedoids <- plot_feature("KMedoids")
+plot_wgcna    <- plot_feature("WGCNA")
+
+plot_gsva
+plot_kmedoids
+plot_wgcna
 ```
+Plot training performance across feature sets
+```{r}
+library(dplyr)
+library(ggplot2)
 
+# Combine both training_standard and training_custom into a single data frame
+make_df_metrics <- function(training_list, label_type) {
+  lapply(names(training_list), function(name) {
+    df <- training_list[[name]]$Model$resample %>%
+      dplyr::mutate(
+        Dataset = name,       # name contains cohort + feature type
+        Type = label_type
+      )
+  }) %>%
+    dplyr::bind_rows()
+}
+
+df_metrics <- bind_rows(
+  make_df_metrics(training_standard, "Standard"),
+  make_df_metrics(training_custom, "Custom")
+)
+
+# Extract feature type (GSVA, KMedoids, WGCNA) for grouping
+df_metrics <- df_metrics %>%
+  mutate(
+    FeatureType = case_when(
+      grepl("GSVA", Dataset) ~ "GSVA",
+      grepl("KMedoids", Dataset) ~ "KMedoids",
+      grepl("WGCNA", Dataset) ~ "WGCNA"
+    ),
+    Cohort = factor(gsub("_(GSVA|KMedoids|WGCNA)$", "", Dataset)),
+    Type = factor(Type, levels = c("Standard", "Custom"))
+  )
+
+# Function to generate paired plots per feature type
+plot_feature_type <- function(ftype) {
+  
+  df_subset <- df_metrics %>% filter(FeatureType == ftype)
+  
+  # Compute summary stats
+  df_summary <- df_subset %>%
+    group_by(Dataset, Type, Cohort) %>% ## Cohort is redundant, just it is used for the labels
+    summarise(
+      AUROC_mean = mean(AUROC),
+      AUROC_sd = sd(AUROC),
+      .groups = "drop"
+    )
+  
+  # Compute mean differences for red connecting lines
+  df_diff <- df_summary %>%
+    select(Cohort, Type, AUROC_mean) %>%
+    tidyr::pivot_wider(names_from = Type, values_from = AUROC_mean) %>%
+    mutate(
+      x = as.numeric(Cohort),
+      x_standard = x - 0.3,
+      x_custom = x + 0.3,
+      y_mid = (Standard + Custom) / 2
+    )
+  
+  # Prepare p-values for ggpubr
+  pvals <- df_subset %>%
+    group_by(Cohort) %>%
+    summarise(
+      pval = t.test(AUROC[Type=="Standard"], AUROC[Type=="Custom"], paired = TRUE)$p.value,
+      max_auroc = max(AUROC),  # maximum AUROC for this cohort
+      .groups = "drop"
+    ) %>%
+    mutate(
+      group1 = "Standard",
+      group2 = "Custom",
+      y.position = max_auroc + 0.02,   # slightly above cohort max
+      p.signif = case_when(
+        pval < 0.001 ~ "***",
+        pval < 0.01  ~ "**",
+        pval < 0.05  ~ "*",
+        TRUE         ~ "ns"
+      )
+    )
+  
+  # Create the plot
+  p <- ggplot(df_subset, aes(x = Cohort, y = AUROC, color = Type)) +
+    geom_boxplot(position = position_dodge(0.8), outlier.shape = NA, alpha = 0.3) +
+    geom_jitter(position = position_jitterdodge(jitter.width = 0.15, dodge.width = 0.8), alpha = 0.4) +
+    geom_point(data = df_summary, 
+               aes(x = Cohort, y = AUROC_mean, color = Type),
+               position = position_dodge(0.8), size = 3) +
+    geom_errorbar(data = df_summary, 
+                  aes(x = Cohort, ymin = AUROC_mean - AUROC_sd, ymax = AUROC_mean + AUROC_sd, color = Type),
+                  position = position_dodge(0.8), width = 0.2,
+                  inherit.aes = FALSE) +
+    geom_segment(data = df_diff,
+                 aes(x = x_standard, xend = x_custom, y = Standard, yend = Custom),
+                 inherit.aes = FALSE,
+                 color = "red",
+                 linetype = "dashed",
+                 linewidth = 0.5
+    ) +
+    # geom_text(data = df_diff,
+    #           aes(x = x, y = y_mid + 0.01, label = sprintf("Δ=%.3f", Custom - Standard)),
+    #           inherit.aes = FALSE,
+    #           color = "red",
+    #           size = 3
+    # ) +
+    ggpubr::stat_pvalue_manual(pvals, 
+                               label = "p.signif", 
+                               x = "Cohort", 
+                               xmin = "group1", 
+                               xmax = "group2", 
+                               y.position = "y.position", 
+                               tip.length = 0.03) +
+    scale_color_manual(values = c("Standard" = "blue", "Custom" = "orange")) +
+    theme_minimal() +
+    labs(y = "AUROC", x = paste0(ftype, " features"), title = paste0("Cross validation training - " , ftype))
+  
+  return(p)
+}
+
+# Generate plots
+plot_GSVA <- plot_feature_type("GSVA")
+plot_KMedoids <- plot_feature_type("KMedoids")
+plot_WGCNA <- plot_feature_type("WGCNA")
+
+# Print plots
+plot_GSVA
+plot_KMedoids
+plot_WGCNA
+```
 Save results
 ```{r}
-save(prediction_standard, prediction_custom, file = "../output/Usecase_Predictions_LODO.RData")
+save(training_standard, training_custom, prediction_standard, prediction_custom, file = "../output/Usecase_Predictions_LODO.RData")
 ```
 

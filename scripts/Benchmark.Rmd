@@ -11,9 +11,10 @@ source("~/Documents/pipeML/R/machine_learning.R")
 library(caret)
 ```
 
+##################### Classification tasks
+
 Load example data
 ```{r}
-library(caret)
 library(pROC)
 library(dplyr)
 library(mlbench)
@@ -208,4 +209,6 @@ ggplot(comparison_df,
     fill = "Framework"
   )
 ```
+##################### Survival tasks
+
 
