@@ -63,7 +63,7 @@ res_classification <- compute_features.training.ML(features_train = X_train,
                                                    k_folds = 5,
                                                    n_rep = 10,
                                                    file_name = "Example_classification",
-                                                   ncores = 1,
+                                                   ncores = 4,
                                                    return = TRUE)
 ```
 
@@ -105,6 +105,12 @@ Prediction
 pred <- compute_prediction(res_classification$Model, X_test, y_test, trait.positive = "1", file.name = "Example_classification", return = T)
 ```
 
+Save prediction metrics
+```{r}
+write.csv(res_classification$Model$pred, file = "../output/Training_metrics_example_classification.csv", row.names = F)
+write.csv(pred$Metrics, file = "../output/Predictions_metrics_example_classification.csv", row.names = F)
+```
+
 ########### Survival task
 
 Load example dataset for survival
@@ -128,7 +134,7 @@ event <- df$status
 Train/test splits
 ```{r}
 set.seed(123)
-train_idx <- caret::createDataPartition(event, p = 0.8, list = FALSE)
+train_idx <- caret::createDataPartition(event, p = 0.7, list = FALSE)
 
 X_train <- X[train_idx, ]
 X_test  <- X[-train_idx, ]
@@ -149,7 +155,7 @@ res_survival <- compute_features.training.ML(features_train = X_train,
                                              k_folds = 5,
                                              n_rep = 10,
                                              file_name = "Example_survival",
-                                             ncores = 2,
+                                             ncores = 4,
                                              return = TRUE)
 ```
 
@@ -193,7 +199,13 @@ pred <- compute_prediction(model = res_survival$Model,
                            time_var = time_test,
                            event_var = event_test, 
                            file.name = "Example_survival", 
-                           return = T)
+                           return = F)
+```
+
+Save prediction metrics
+```{r}
+write.csv(res_survival$Model$Prediction_folds, file = "../output/Training_metrics_example_survival.csv", row.names = F)
+write.csv(pred$preds, file = "../output/Predictions_metrics_example_survival.csv", row.names = F)
 ```
 
 Save results

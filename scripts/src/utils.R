@@ -346,7 +346,7 @@ prepare_GSVA_folds <- function(data, folds = NULL, bestune = NULL) {
     train_cell_data_final <- as.data.frame(train_features)
     train_cell_data_final$target <- obs_train
     
-    custom_output <- NULL
+    custom_output <- train_features
     
     return(list(train_cell_data_final, custom_output, bestune))
     
@@ -460,5 +460,199 @@ prepare_WGCNA_folds <- function(data, folds = NULL, power = 6, bestune = NULL) {
     }
     
     return(processed_folds)
+  }
+}
+
+compute_wgcna_features_modular <- function(
+    counts, 
+    power = 6,                  # Soft-thresholding power
+    TOMType = "unsigned",       # TOM type: "unsigned" or "signed"
+    minModuleSize = 30,         # Minimum number of genes per module
+    mergeCutHeight = 0.25,      # Threshold to merge similar modules
+    deepSplit = 2,              # Sensitivity of module detection
+    modules = NULL              # Predefined modules (optional)
+) {
+  
+  # Standardize gene names
+  rownames(counts) <- gsub("-", ".", rownames(counts))
+  datExpr <- t(counts)  # samples as rows, features as columns
+  
+  # Use base R cor for WGCNA
+  cor <- WGCNA::cor
+  
+  # TRAINING MODE: compute modules if not provided
+  if (is.null(modules)) {
+    net <- WGCNA::blockwiseModules(
+      datExpr,
+      power = power,
+      TOMType = TOMType,
+      minModuleSize = minModuleSize,
+      mergeCutHeight = mergeCutHeight,
+      deepSplit = deepSplit,
+      verbose = 0,
+      nThreads = 1 ## force not hyper-threading
+    )
+    
+    modules <- net$colors
+    names(modules) <- colnames(datExpr)
+  }
+  
+  # Compute module eigengenes (first PC)
+  module_features <- sapply(unique(modules), function(mod) {
+    genes <- names(modules[modules == mod])
+    pc <- prcomp(datExpr[, genes, drop = FALSE])
+    pc$x[,1]
+  })
+  
+  colnames(module_features) <- paste0("Module_", seq_len(ncol(module_features)))
+  
+  return(list(
+    features = as.matrix(module_features),
+    modules = modules
+  ))
+}
+
+prepare_WGCNA_folds_modular <- function(
+    data,
+    folds = NULL,
+    bestune = NULL,
+    ncores = NULL,
+    power = 6,
+    TOMType = "unsigned",
+    minModuleSize = 30,
+    mergeCutHeight = 0.25,
+    deepSplit = 2
+) {
+  
+  if (!is.null(bestune)) {
+    # ---- Full training set with best parameters ----
+    obs_train <- data$target
+    data$target <- NULL
+    
+    required_cols <- c("power", "minModuleSize", "mergeCutHeight", "deepSplit")
+    
+    best_params <- if (is.data.frame(bestune)) {
+      if (all(required_cols %in% names(bestune))) {
+        dplyr::select(bestune, dplyr::all_of(required_cols))
+      } else {
+        message("bestune missing some parameters; using defaults.")
+        tibble::tibble(
+          power = power,
+          TOMType = TOMType,
+          minModuleSize = minModuleSize,
+          mergeCutHeight = mergeCutHeight,
+          deepSplit = deepSplit
+        )
+      }
+    } else if (is.list(bestune)) {
+      if (all(required_cols %in% names(bestune))) {
+        tibble::as_tibble(bestune[required_cols])
+      } else {
+        message("bestune missing some parameters; using defaults.")
+        tibble::tibble(
+          power = power,
+          TOMType = TOMType,
+          minModuleSize = minModuleSize,
+          mergeCutHeight = mergeCutHeight,
+          deepSplit = deepSplit
+        )
+      }
+    } else {
+      stop("`bestune` must be a data.frame or list.")
+    }
+    
+    wgcna_result <- compute_wgcna_features_modular(
+      counts = t(data),
+      power = best_params$power,
+      TOMType = TOMType, ### fix parameter
+      minModuleSize = best_params$minModuleSize,
+      mergeCutHeight = best_params$mergeCutHeight,
+      deepSplit = best_params$deepSplit
+    )
+    
+    train_cell_data_final <- as.data.frame(wgcna_result$features)
+    train_cell_data_final$target <- obs_train
+    
+    custom_output <- wgcna_result
+    
+    return(list(train_cell_data_final, custom_output, best_params))
+    
+  } else {
+    # ---- Tunable grid ----
+    custom_grid <- expand.grid(
+      power = power,
+      minModuleSize = minModuleSize,
+      mergeCutHeight = mergeCutHeight,
+      deepSplit = deepSplit,
+      stringsAsFactors = FALSE
+    )
+    
+    # ---- Parallel setup ----
+    if (is.null(ncores)) ncores <- parallel::detectCores() - 2
+    cl <- parallel::makeCluster(ncores)
+    doParallel::registerDoParallel(cl)
+    
+    processed_folds <- foreach::foreach(i = seq_along(folds), .packages = c("dplyr")) %dopar% {
+      source("~/Documents/pipeML_paper/scripts/src/utils.R")
+      source("~/Documents/pipeML/R/machine_learning.R")
+      
+      cat("Starting fold", names(folds)[i], "\n")
+      
+      train_idx <- folds[[i]]
+      test_idx <- setdiff(seq_len(nrow(data)), train_idx)
+      
+      train_data <- data[train_idx, , drop = FALSE]
+      obs_train <- train_data$target
+      train_data$target <- NULL
+      
+      test_data <- data[test_idx, , drop = FALSE]
+      obs_test <- test_data$target
+      test_data$target <- NULL
+      
+      fold_results <- lapply(seq_len(nrow(custom_grid)), function(j) {
+        cat("Starting param combination", j, "\n")
+        
+        params <- custom_grid[j, ]
+        
+        # ---- Train WGCNA ----
+        wgcna_train <- compute_wgcna_features_modular(
+          counts = t(train_data),
+          power = params$power,
+          TOMType = TOMType,
+          minModuleSize = params$minModuleSize,
+          mergeCutHeight = params$mergeCutHeight,
+          deepSplit = params$deepSplit
+        )
+        
+        train_features <- as.data.frame(wgcna_train$features)
+        train_features$target <- obs_train
+        
+        # ---- Test projection ----
+        wgcna_test <- compute_wgcna_features_modular(
+          counts = t(test_data),
+          modules = wgcna_train$modules
+        )
+        test_features <- as.data.frame(wgcna_test$features)
+        
+        list(
+          train_data = train_features,
+          test_data = test_features,
+          obs_test = obs_test,
+          rowIndex = test_idx,
+          fold_name = names(folds)[i],
+          params = params
+        )
+      })
+      
+      # Save each fold
+      filename <- file.path("Results", paste0("fold_", names(folds)[i], ".rds"))
+      saveRDS(fold_results, file = filename)
+      
+      fold_results
+    }
+    
+    parallel::stopCluster(cl)
+    unregister_dopar() # stop background dopar
+    
   }
 }

@@ -17,103 +17,55 @@ source("src/utils.R")
 Load data
 ```{r}
 lnames = load("../input/dataInput_Melanoma.RData")
-```
+counts = select_top_variable_genes(counts, 5000)
 
-Set params configuration
-```{r}
-custom_grid <- expand.grid(
-  n_pc = c(5, 10, 20),
-  top_var_genes = c(0, 2000, 5000),
-  min_var = c(0, 1e-4, 1e-2)
-)
+traitData = traitData %>%
+  dplyr::filter(Cohort == "Hugo")
+
+counts = counts[,colnames(counts)%in%rownames(traitData)]
 ```
 
 Training with different hyperparams configurations
 ```{r}
-results_grid <- vector("list", nrow(custom_grid))
+res_params <- compute_features.training.ML(features_train = t(counts), 
+                                          target_var = traitData$Response,
+                                          task_type = "classification",
+                                          trait.positive = "R",
+                                          metric = "AUROC",
+                                          k_folds = 5,
+                                          n_rep = 10,
+                                          LODO = TRUE,
+                                          batch_var = "Cohort",
+                                          file_name = "Melanoma_hyperparams",
+                                          ncores = 2,
+                                          return = FALSE,
+                                          fold_construction_fun = prepare_WGCNA_folds_modular,
+                                          fold_construction_args_fixed = list(TOMType="signed", ncores = 2),
+                                          # Tunable parameters (to explore combinations)
+                                          fold_construction_args_tunable = list(
+                                            power = c(6, 8, 10),                 # WGCNA soft-thresholding powers
+                                            minModuleSize = c(20, 50, 100),       # Minimum genes per module
+                                            mergeCutHeight = c(0.15, 0.25, 0.35),# Module merging thresholds
+                                            deepSplit = c(1, 2, 3)              # Module splitting sensitivity
+                                          ))
 
-for (i in seq_len(nrow(custom_grid))) {
-
-  params_i <- custom_grid[i, ]
-
-  res_i <- compute_features.training.ML(features_train = t(counts), 
-                                        target_var = traitData$Response,
-                                        task_type = "classification",
-                                        trait.positive = "R",
-                                        metric = "AUROC",
-                                        k_folds = 5,
-                                        n_rep = 1,
-                                        LODO = TRUE,
-                                        batch_var = "Cohort",
-                                        file_name = paste0("Melanoma_grid_", i),
-                                        ncores = 4,
-                                        return = FALSE,
-                                        fold_construction_fun = prepare_PCA_folds,
-                                        fold_construction_args_fixed = list(n_pc = params_i$n_pc,
-                                                                            top_var_genes = params_i$top_var_genes,
-                                                                            min_var = params_i$min_var))
-
-  results_grid[[i]] <- list(
-    params = params_i,
-    result = res_i
-  )
-}
 ```
 
-Process results
+Plot hyperparams combinations
 ```{r}
-library(purrr)
-library(dplyr)
-library(tibble)
+library(ggplot2)
 
-df_grid_perf <- imap_dfr(results_grid, function(x, i) {
+df <- res_params$Model$results
 
-  params <- x$params
-  auroc_tbl <- x$result$AUROC_median
+df$param_combination <- seq_len(nrow(df))
 
-  tibble(
-    run_id = i,
-
-    # ---- performance aggregated across ML models ----
-    AUROC = median(auroc_tbl$Mean_AUROC, na.rm = TRUE),
-
-    # ---- hyperparameters ----
-    n_pc = params$n_pc,
-    top_var_genes = params$top_var_genes,
-    min_var = params$min_var
-  )
-})
-
-df_grid_perf <- df_grid_perf %>%
-  dplyr::mutate(
-    config_id = run_id
-  )
+ggplot(df, aes(AUROC)) +
+  geom_histogram(bins = 40, fill = "red", alpha = 0.7) +
+  theme_bw()
 ```
 
-Plot results
+Save results 
 ```{r}
-ggplot(df_grid_perf, aes(x = config_id, y = AUROC, group = 1)) +
-  geom_line(color = "red", linewidth = 0.8) +
-  geom_point(size = 2.5, alpha = 0.85) +
-  geom_hline(
-    yintercept = median(df_grid_perf$AUROC),
-    linetype = "dashed",
-    color = "grey40"
-  ) +
-  scale_y_continuous(
-    limits = c(0.5, 0.7),
-    breaks = seq(0, 1, by = 0.1)
-  ) +
-  labs(
-    x = "Hyperparameter configuration",
-    y = "Median AUROC",
-    title = "Model performance across custom-fold hyperparameters"
-  ) +
-  theme_classic(base_size = 14) +
-  theme(
-    axis.text.x  = element_blank(),
-    axis.ticks.x = element_blank(),
-    plot.title   = element_text(face = "bold")
-  )
+write.csv(res_params$Model$results, file = "../output/Hyperparams_combinations_WGCNA.csv")
 ```
 

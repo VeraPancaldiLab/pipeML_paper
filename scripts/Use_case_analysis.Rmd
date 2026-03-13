@@ -68,7 +68,7 @@ for (cohort in unique(traitData$Cohort)) {
       LODO           = TRUE,
       batch_var      = "Cohort",
       file_name      = paste0("Standard_melanoma_", cohort, "_", feat_name),
-      ncores         = 4,
+      ncores         = 1,
       return         = TRUE
     )
 
@@ -76,8 +76,10 @@ for (cohort in unique(traitData$Cohort)) {
     test_features <- switch(
       feat_name,
 
-      GSVA = compute_gsva_features(counts_test),
-
+      GSVA = compute_gsva_features(
+        counts_test
+      ),
+      
       KMedoids = compute_kmedoids_features(
         counts_test,
         clusters = kmed_train$clusters
@@ -90,13 +92,12 @@ for (cohort in unique(traitData$Cohort)) {
     )
 
     # ---- Predict on test set ----
-    pred <- pipeML::compute_prediction(
-      res_standardCV,
+    pred <- compute_prediction(
+      res_standardCV$Model,
       test_features,
       traitData_test[,"Response"],
       trait.positive = "R",
       stack = FALSE,
-      maximize = "Accuracy",
       return = FALSE
     )
 
@@ -160,7 +161,7 @@ for (cohort in unique(traitData$Cohort)) {
       LODO           = TRUE,
       batch_var      = "Cohort",
       file_name      = paste0("Custom_melanoma_", cohort, "_", feat_name),
-      ncores         = 4,
+      ncores         = 1,
       return         = TRUE,
       fold_construction_fun = fold_fun,
       fold_construction_args_fixed = fold_args
@@ -184,13 +185,12 @@ for (cohort in unique(traitData$Cohort)) {
     )
 
     # ---- Predict on test set ----
-    pred <- pipeML::compute_prediction(
-      res_customCV,
+    pred <- compute_prediction(
+      res_customCV$Model,
       test_features,
       traitData_test[,"Response"],
       trait.positive = "R",
       stack = FALSE,
-      maximize = "Accuracy",
       return = FALSE
     )
     
@@ -204,7 +204,7 @@ for (cohort in unique(traitData$Cohort)) {
 }
 ```
 
-Plot prediction performance per feature test
+Extract performances
 ```{r}
 library(dplyr)
 library(ggplot2)
@@ -229,9 +229,38 @@ extract_perf <- function(pred_list, method_name) {
   }))
 }
 
+# Helper function to extract training performances
+make_df_metrics <- function(training_list, label_type) {
+  lapply(names(training_list), function(name) {
+    df <- training_list[[name]]$Model$resample %>%
+      dplyr::mutate(
+        Dataset = name,       # name contains cohort + feature type
+        Type = label_type
+      )
+  }) %>%
+    dplyr::bind_rows()
+}
+
+#Extract prediction performances
 perf_standard <- extract_perf(prediction_standard, "Standard CV")
 perf_custom   <- extract_perf(prediction_custom, "Custom CV (Leak-free)")
 
+
+# Combine both training_standard and training_custom into a single data frame
+train_standard = make_df_metrics(training_standard, "Standard")
+train_custom = make_df_metrics(training_custom, "Custom")
+
+save(perf_standard, perf_custom, train_standard, train_custom, file = "../output/Performances_use_case.RData")
+```
+
+Checkpoint: Load files
+```{r}
+load("../output/Performances_use_case.RData")
+df_metrics <- bind_rows(train_standard, train_custom)
+```
+
+Plot prediction performance per feature test
+```{r}
 perf_all <- rbind(perf_standard, perf_custom)
 
 perf_all$Cohort <- factor(perf_all$Cohort)
@@ -266,27 +295,11 @@ plot_gsva
 plot_kmedoids
 plot_wgcna
 ```
+
 Plot training performance across feature sets
 ```{r}
 library(dplyr)
 library(ggplot2)
-
-# Combine both training_standard and training_custom into a single data frame
-make_df_metrics <- function(training_list, label_type) {
-  lapply(names(training_list), function(name) {
-    df <- training_list[[name]]$Model$resample %>%
-      dplyr::mutate(
-        Dataset = name,       # name contains cohort + feature type
-        Type = label_type
-      )
-  }) %>%
-    dplyr::bind_rows()
-}
-
-df_metrics <- bind_rows(
-  make_df_metrics(training_standard, "Standard"),
-  make_df_metrics(training_custom, "Custom")
-)
 
 # Extract feature type (GSVA, KMedoids, WGCNA) for grouping
 df_metrics <- df_metrics %>%
@@ -393,8 +406,63 @@ plot_GSVA
 plot_KMedoids
 plot_WGCNA
 ```
-Save results
+
+Save results for Supplementary Material
+
+Training metrics
 ```{r}
-save(training_standard, training_custom, prediction_standard, prediction_custom, file = "../output/Usecase_Predictions_LODO.RData")
+library(openxlsx)
+
+# Create workbook
+wb <- createWorkbook()
+
+cohorts <- c("Hugo", "MGH", "Liu", "Gide", "Van_allen", "Riaz")
+methods <- c("GSVA", "KMedoids", "WGCNA")
+
+for (cohort in cohorts) {
+  for (method in methods) {
+    
+    obj_name <- paste0(cohort, "_", method)
+    sheet_name <- paste0("Held_out_", cohort, "_", method)
+    
+    # Extract prediction table
+    pred_data <- training_standard[[obj_name]]$Model$pred
+    
+    # Add sheet and write data
+    addWorksheet(wb, sheet_name)
+    writeData(wb, sheet_name, pred_data)
+  }
+}
+
+# Save workbook
+saveWorkbook(wb, "../output/Supplementary_Table_4.xlsx", overwrite = TRUE)
 ```
 
+Prediction metrics
+```{r}
+library(openxlsx)
+
+# Create workbook
+wb <- createWorkbook()
+
+cohorts <- c("Hugo", "MGH", "Liu", "Gide", "Van_allen", "Riaz")
+methods <- c("GSVA", "KMedoids", "WGCNA")
+
+for (cohort in cohorts) {
+  for (method in methods) {
+    
+    obj_name <- paste0(cohort, "_", method)
+    sheet_name <- paste0("Held_out_", cohort, "_", method)
+    
+    # Extract prediction table
+    pred_data <- prediction_standard[[obj_name]]$Metrics
+    
+    # Add sheet and write data
+    addWorksheet(wb, sheet_name)
+    writeData(wb, sheet_name, pred_data)
+  }
+}
+
+# Save workbook
+saveWorkbook(wb, "../output/Supplementary_Table_5.xlsx", overwrite = TRUE)
+```
