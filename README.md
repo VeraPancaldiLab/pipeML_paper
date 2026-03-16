@@ -1,10 +1,6 @@
-# pipeML
+# A new pipeline for cross-validation fold-aware machine learning prediction of clinical outcomes addresses hidden data-leakage in omics based 'predictors'.
 
-A robust R machine learning pipeline for classification tasks and survival analysis
-
-This repository contains the code to reproduce the analysis of the paper:
-
-*Hurtado, M. & Pancaldi, V. (2025). pipeML – XXX*
+This repository contains the code to reproduce the analysis of the paper
 
 ### Install from source
 Clone the repository:
@@ -14,13 +10,9 @@ git clone https://github.com/VeraPancaldiLab/pipeML_paper
 
 ## Project organization
 - **input/**: Input files used during analysis (e.g. raw counts, metadata).
-- **output/**: Intermediate files generated.
+- **output/**: Output files generated.
 - **scripts/**: Codes used for analysis.
-  -  `Subgroups_analysis.Rmd`: Subgroup analysis (**Result: Grouped features preserve sample clustering structure and Grouping features preserves original data structure**).
-  -  `ML_analysis.Rmd`: Analysis for Vanderbilt early stages samples (**Result: Grouped features are highly predictive of immunotherapy response**).
-  -  `Metacells.Rmd`: Metacell construction based on single cell data (**Result: Validating subgrouped features using scRNAseq datasets**).
-  -  `Deconvolution_SC.Rmd`: Deconvolution based on single cell (**Result: Validating subgrouped features using scRNAseq datasets**). 
-- **Results/**: Figures and generated cell signatures used in the paper. 
+- **Results/**: Figures and other results used for the paper. 
 
 ## Environment
 
