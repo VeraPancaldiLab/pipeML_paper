@@ -1,0 +1,6 @@
+"Task","Model","Framework","CV_mean","CV_sd","Test","Best"
+"Classification","GLMNET","tidymodels",0.852785256410256,0.0725462598553388,0.827450980392157,"penalty=0.0379, mixture=0.25"
+"Classification","RF","tidymodels",0.895467261904762,0.0632814132809585,0.93578431372549,"mtry=12"
+"Classification","XGBoost","tidymodels",0.911004120879121,0.0629889059240268,0.904901960784314,"trees=500, tree_depth=6, learn_rate=0.1"
+"Survival","Cox PH","tidymodels",0.597389836525292,0.0848786371771478,0.662756598240469,""
+"Survival","Penalized Cox","tidymodels",0.606788516692226,0.0746942942913358,0.657869012707722,"penalty=1, mixture=0"

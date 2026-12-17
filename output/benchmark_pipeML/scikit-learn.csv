@@ -1,0 +1,6 @@
+Task,Model,Framework,CV_mean,CV_sd,Test,Best
+Classification,GLMNET,scikit-learn,0.8510018315018314,0.059875115999658425,0.8225490196078431,"{""model__C"": 0.2288759460703436, ""model__l1_ratio"": 0.25}"
+Classification,RF,scikit-learn,0.90422847985348,0.05362949095373734,0.9372549019607843,"{""max_features"": 12}"
+Classification,XGBoost,scikit-learn,0.921198717948718,0.046911202537977384,0.8950980392156862,"{""learning_rate"": 0.1, ""max_depth"": 6, ""n_estimators"": 300}"
+Survival,Cox PH,scikit-learn,0.6053698733799667,0.055203745741546226,0.6627565982404692,"{""alpha"": 0}"
+Survival,Penalized Cox,scikit-learn,0.6127507408442044,0.06307003221074879,0.6578690127077224,"{""model__alphas"": [1], ""model__l1_ratio"": 1e-06}"

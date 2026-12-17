@@ -1,0 +1,142 @@
+---
+title: "General supplementary tables"
+author: "Marcelo Hurtado"
+output: html_document
+knit: (function(input, ...) rmarkdown::render(input, output_dir = tempdir()))
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(message = FALSE, warning = FALSE)
+dir.create("../Supplementary_material/General", showWarnings = FALSE, recursive = TRUE)
+```
+
+Supplementary Tables 1 (datasets), 2 (pipeML models and hyperparameter grids) and 3 (feature methods and their
+parameters). Run after published_papers_analysis.Rmd (it builds the Result 1 input files).
+
+```{r}
+library(pipeML)
+library(dplyr)
+```
+
+## Supplementary Table 1: datasets
+
+```{r}
+load("../input/dataInput_Melanoma.RData")
+veer = readRDS("../input/vantVeer2002.rds")
+braun = readRDS("../input/Braun2020.rds")
+mariathasan = readRDS("../input/Mariathasan2018.rds")
+clinical = read.csv("../input/ClinicalData_Mariathasan.csv", row.names = 1, check.names = FALSE)
+bladder = clinical[!is.na(clinical$binaryResponse), ]
+data(Sonar, package = "mlbench")
+lung = pipeML::data_example_survival
+
+row = function(dataset, cancer, data, outcome, positive, negative, source, results) {
+  data.frame(Dataset = dataset, Cancer = cancer, Data = data, Patients = positive + negative, Outcome = outcome,
+             `Positive class` = positive, `Negative class` = negative, Source = source, Results = results,
+             check.names = FALSE)
+}
+melanoma_source = c(Gide = "Gide et al. 2019 (PRJEB23709)", Hugo = "Hugo et al. 2016 (GSE78220)",
+                    Liu = "Liu et al. 2019 (dbGaP phs000452)", MGH = "Auslander et al. 2018 (GSE115821)",
+                    Riaz = "Riaz et al. 2017 (GSE91061)", Van_allen = "Van Allen et al. 2015 (dbGaP phs000452)")
+melanoma = bind_rows(lapply(names(melanoma_source), function(co) {
+  r = traitData$Response[traitData$Cohort == co]
+  row(paste("Melanoma,", co), "Melanoma (immune checkpoint blockade)", "RNA-seq, log2(TPM + 1)",
+      "Response (R vs NR)", sum(r == "R"), sum(r == "NR"), melanoma_source[[co]],
+      c(Gide = "Results 1 (Chen), 3, 5, 6, 7", Hugo = "Results 1 (Wang), 5, 6, 7", Liu = "Results 1 (Chen), 5, 6, 7",
+        MGH = "Results 5, 6, 7", Riaz = "Results 1 (Wang, Chen), 5, 6, 7", Van_allen = "Results 5, 6, 7")[[co]])
+}))
+
+datasets = bind_rows(
+  row("van 't Veer 2002", "Breast cancer", "Microarray, log10 ratios", "Distant metastasis within 5 years (DM vs NODM)",
+      sum(veer$response == "DM"), sum(veer$response == "NODM"), "Bioconductor cancerdata (VEER1)", "Result 1"),
+  row("Braun 2020", "Renal cell carcinoma (nivolumab)", "RNA-seq, normalized expression as published",
+      "Response (CR/PR vs other)", sum(braun$response == "R"), sum(braun$response == "NR"),
+      "Braun et al. 2020, Supplementary Tables 1 and 4", "Result 1 (Chen)"),
+  row("Mariathasan 2018 (all patients)", "Urothelial carcinoma (atezolizumab)", "RNA-seq, raw counts to log2(TPM + 1)",
+      "Response (CR/PR vs other)", sum(mariathasan$response == "R"), sum(mariathasan$response == "NR"),
+      "IMvigor210CoreBiologies 1.0.1", "Result 1 (Chen)"),
+  row("Mariathasan 2018 (CR and PD)", "Urothelial carcinoma (atezolizumab)", "RNA-seq, raw counts",
+      "Response (CR vs PD), shuffled", sum(bladder$binaryResponse == "CR/PR"), sum(bladder$binaryResponse != "CR/PR"),
+      "IMvigor210CoreBiologies", "Result 2"),
+  melanoma,
+  row("Sonar", "-", "60 sonar signal features", "Mine vs rock", sum(Sonar$Class == "M"), sum(Sonar$Class == "R"),
+      "mlbench", "Result 4"),
+  row("lung", "Advanced lung cancer", "8 clinical variables, complete cases", "Survival (deaths vs censored)",
+      sum(lung$status == 1), sum(lung$status == 0), "survival (pipeML data_example_survival)", "Result 4"))
+datasets
+```
+
+## Supplementary Table 2: pipeML models and hyperparameter grids
+
+Grids computed on a training set with 20 features (mtry of RF and RANGER, sigma of SVM_radial and the thresholds of
+PAM depend on the training samples of each fold).
+```{r}
+set.seed(123)
+example = data.frame(matrix(rnorm(60 * 20), 60, 20), target = factor(rep(c("no", "yes"), 30)))
+registry = pipeML:::ml_model_registry()
+depends = c(RF = "mtry: 20%, 55% and 90% of the features", RANGER = "mtry: 20%, 55% and 90% of the features",
+            SVM_radial = "sigma: 90%, 50% and 10% quantiles of 1 / |x - x'|^2 (scaled features)",
+            PAM = "thresholds: 5 values between the second smallest and second largest pamr thresholds")
+models = bind_rows(lapply(names(registry), function(m) {
+  grid = pipeML:::get_tune_grid(registry[[m]]$grid, example)
+  values = sapply(names(grid), function(h) paste0(h, " = ", paste(unique(if (is.numeric(grid[[h]])) signif(grid[[h]], 3) else grid[[h]]), collapse = ", ")))
+  data.frame(Task = "Classification", Model = m, `caret method` = registry[[m]]$method,
+             Hyperparameters = if (m %in% names(depends)) depends[[m]] else paste(values, collapse = "; "),
+             Combinations = nrow(grid), check.names = FALSE)
+}))
+coxnet = pipeML:::get_default_hyperparams("proportional_hazards_glmnet")
+models = bind_rows(models,
+  data.frame(Task = "Survival", Model = c("Cox PH", "Penalized Cox"), `caret method` = c("cox_ph_survival", "proportional_hazards_glmnet"),
+             Hyperparameters = c("-", paste0("penalty = ", paste(signif(coxnet$penalty, 3), collapse = ", "),
+                                             "; mixture = ", paste(coxnet$mixture, collapse = ", "))),
+             Combinations = c(1, length(coxnet$penalty) * length(coxnet$mixture)), check.names = FALSE))
+names(models)[3] = "Method (caret or tidymodels)"
+models
+```
+
+## Supplementary Table 3: feature methods and their parameters
+
+```{r}
+# Arguments used (defaults, except those given in ...)
+args_text = function(f, ...) {
+  a = formals(getExportedValue("pipeML", f))
+  a = a[setdiff(names(a), "tunable")]
+  a[names(list(...))] = list(...)
+  paste(names(a), sapply(a, function(v) paste(deparse(v), collapse = "")), sep = " = ", collapse = "; ")
+}
+features = data.frame(
+  Results = c("Result 1 (van 't Veer)", "Result 1 (Wang)", "Result 1 (Chen)", "Result 2", "Result 5", "Result 5", "Result 5", "Result 5 (joint tuning)",
+              "Result 6", "Result 6", "Result 6", "Result 6", "Result 6", "Result 6", "Result 6", "Result 6", "Result 7"),
+  Method = c("DEG (limma)", "WGCNA hub genes (Wang 2020)", "ComBat", "DEG (limma-voom)", "GSVA (KEGG)", "K-medoids",
+             "WGCNA", "WGCNA", "PCA", "NMF", "WGCNA", "ssGSEA (KEGG)", "multideconv", "easier", "ComBat + PCA",
+             "DEG (limma)", "WGCNA"),
+  Call = c("prepare_deg_folds(method = \"limma\", n_genes = 70)", "custom fold function (published_papers_analysis.Rmd)",
+           "train_models(scaling = \"combat\")", "prepare_deg_folds(method = \"voom\")",
+           "custom fold function (functions.R)", "custom fold function (functions.R)", "custom fold function (functions.R)",
+           "custom fold function (functions.R), tunable", "prepare_pca_folds()", "prepare_nmf_folds()",
+           "prepare_wgcna_folds()", "prepare_gsva_folds(gene_sets = \"KEGG\", method = \"ssgsea\")",
+           "prepare_multideconv_folds()", "prepare_easier_folds()", "ComBat (pipeML) then prepare_pca_folds()",
+           "prepare_deg_folds(method = \"limma\")", "prepare_wgcna_folds(), tunable"),
+  Parameters = c(args_text("prepare_deg_folds", n_genes = 70),
+                 "5000 most variable genes; WGCNA signed, power = 6, minModuleSize = 30; module most correlated with response; 13 hub genes (module membership); single-gene AUROC > 0.6 in either direction",
+                 "location and scale per cohort learned on the training samples",
+                 args_text("prepare_deg_folds", method = "voom"),
+                 "5000 most variable genes; GSVA, kcdf = Gaussian, MSigDB C2 CP:KEGG",
+                 "5000 most variable genes; cluster::clara, k = 50, samples = 10; features = mean of each cluster",
+                 "5000 most variable genes; power = 6, TOMType = unsigned, minModuleSize = 30, mergeCutHeight = 0.15 (pipeML) or 0.25 (tidymodels), deepSplit = 2",
+                 "5000 most variable genes; TOMType = signed; tuned: power = 6, 8; minModuleSize = 20, 50; mergeCutHeight = 0.25; deepSplit = 2",
+                 args_text("prepare_pca_folds"), args_text("prepare_nmf_folds"), args_text("prepare_wgcna_folds"),
+                 args_text("prepare_gsva_folds", gene_sets = "KEGG", method = "ssgsea"), args_text("prepare_multideconv_folds"), args_text("prepare_easier_folds"),
+                 paste("ComBat learned on the training samples;", args_text("prepare_pca_folds")),
+                 args_text("prepare_deg_folds"),
+                 paste(args_text("prepare_wgcna_folds"), "; tuned: power = 6, 8, 10, 12; min_module_size = 10, 30, 50, 100")),
+  Input = c("log10 ratios", "log2(TPM + 1)", "LM.SIG genes", "raw counts", rep("log2(TPM + 1)", 7), "log2(TPM + 1)",
+            "deconvolution (multideconv 0.2.0)", "linear TPM", "log2(TPM + 1)", "log2(TPM + 1)", "log2(TPM + 1)"))
+features
+```
+
+```{r}
+openxlsx::write.xlsx(list(Datasets = datasets), "../Supplementary_material/General/Supplementary_Table_1.xlsx", overwrite = TRUE)
+openxlsx::write.xlsx(list(Models = models), "../Supplementary_material/General/Supplementary_Table_2.xlsx", overwrite = TRUE)
+openxlsx::write.xlsx(list(`Feature methods` = features), "../Supplementary_material/General/Supplementary_Table_3.xlsx", overwrite = TRUE)
+```

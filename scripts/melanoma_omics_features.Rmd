@@ -1,0 +1,260 @@
+---
+title: "R6 - Prebuilt omics features with and without leakage (melanoma)"
+author: "Marcelo Hurtado"
+output: html_document
+knit: (function(input, ...) rmarkdown::render(input, output_dir = tempdir()))
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(fig.path = "../Results/melanoma_omics_features/", dev = "ragg_png", dpi = 300, message = FALSE, warning = FALSE)
+dir.create("../Results/melanoma_omics_features", showWarnings = FALSE, recursive = TRUE)
+dir.create("../output/melanoma_omics_features", showWarnings = FALSE, recursive = TRUE)
+```
+
+Eight pipeML prebuilt fold functions on the six melanoma cohorts. Leakage-free: features learned inside each inner
+fold. Leakage: features learned once on all training samples before the inner CV.
+
+1. LODO: each cohort held out, inner leave-one-cohort-out on the five training cohorts, 16 default models.
+2. Cohort size: PCA, WGCNA and multideconv within Hugo, Riaz and Liu alone (outer 5-fold stratified, inner 5-fold).
+
+One result file per method and cohort in `output/melanoma_omics_features/` (existing files are skipped). The DEG and ComBat + PCA files
+were run with pipeML 0.0.3 (commit bc6e9bf, per-fit seeds); the other methods with the version before.
+
+```{r}
+library(pipeML)
+library(dplyr)
+library(tidyr)
+source("functions.R")
+options(omnipathr.logfile = "none")
+```
+
+Data: log2(TPM + 1), linear TPM (easier) and deconvolution (multideconv)
+```{r}
+load("../input/dataInput_Melanoma.RData")
+log_tpm = t(counts)
+tpm = 2^log_tpm - 1
+deconv = read.csv("../input/Deconvolution_Melanoma.csv", row.names = 1, check.names = FALSE)[rownames(log_tpm), ]
+response = traitData[rownames(log_tpm), "Response"]
+cohort = traitData[rownames(log_tpm), "Cohort"]
+table(cohort, response)
+```
+
+ComBat between the cohorts before PCA: learned on the samples given to fit(), other samples corrected with their
+own cohort's location and scale, back on the scale of the data
+```{r}
+with_combat = function(ff) {
+  e = environment(ff$build)
+  combat_apply = function(bc, x, cohort) {
+    if (is.null(cohort)) cohort = rep("new_cohort", nrow(x))
+    z = as.matrix(pipeML:::apply_scaling(as.data.frame(x, check.names = FALSE), bc, cohort))
+    as.data.frame(sweep(sweep(z, 2, bc$pooled$scale, "*"), 2, bc$pooled$center, "+"), check.names = FALSE)
+  }
+  fold_features(
+    fit = function(x, cohort, ...) {
+      bc = pipeML:::compute_scaling(as.matrix(x), "combat", cohort)
+      c(do.call(e$fit, c(list(combat_apply(bc, x, cohort)), list(...))), list(combat = bc))
+    },
+    project = function(fitted, x, cohort = NULL) e$project(fitted, combat_apply(fitted$combat, x, cohort)),
+    fixed = e$fixed, tunable = e$tunable)
+}
+```
+
+Methods: input and fold function
+```{r}
+methods = list(
+  PCA = list(input = log_tpm, ff = function() prepare_pca_folds()),
+  NMF = list(input = log_tpm, ff = function() prepare_nmf_folds()),
+  WGCNA = list(input = log_tpm, ff = function() prepare_wgcna_folds()),
+  ssGSEA = list(input = log_tpm, ff = function() prepare_gsva_folds(gene_sets = "KEGG", method = "ssgsea")),
+  multideconv = list(input = deconv, ff = function() prepare_multideconv_folds()),
+  easier = list(input = tpm, ff = function() prepare_easier_folds()),
+  ComBat_PCA = list(input = log_tpm, ff = function() with_combat(prepare_pca_folds())),
+  DEG = list(input = log_tpm, ff = function() prepare_deg_folds(method = "limma")))
+method_names = c(PCA = "PCA", NMF = "NMF", WGCNA = "WGCNA", ssGSEA = "ssGSEA", multideconv = "multideconv",
+                 easier = "easier", ComBat_PCA = "ComBat + PCA", DEG = "DEG")
+```
+
+One arm: CV of every model and setting, best setting and held-out AUROC of every model (selected = best CV)
+```{r}
+run_arm = function(arm, ff_fun, x, y, x_test, y_test, cohort = NULL, inner = "leave_one_cohort_out") {
+  fit = function(features, custom = NULL) {
+    set.seed(123)
+    train_models(features, target_var = y, task_type = "classification", positive_class = "R", metric = "AUROC",
+                 k_folds = 5, n_rep = 1, batch_var = cohort, inner_cv = inner, custom_features = custom,
+                 impute = "median")
+  }
+  if (arm == "leak_free") {
+    res = fit(x, ff_fun())
+  } else {
+    ff = ff_fun()
+    learned = learn_features(ff, x, y, "R", cohort)
+    res = fit(learned$features)
+    x_test = ff$test(learned$fitted, x_test)
+  }
+  set.seed(123)
+  pm = compute_prediction_models(res, x_test, y_test)
+  best = bind_rows(lapply(names(res$ML_Models), function(m) {
+    b = res$ML_Models[[m]]$bestTune
+    data.frame(Model = m, Setting = paste(paste0(names(b), "=", sapply(b, function(v) as.character(v[1]))), collapse = ", "))
+  }))
+  list(grid = cv_grid(res), best = best,
+       summary = as.data.frame(pm$Summary[, c("Model", "Selected", "CV_AUROC", "Test_AUROC")]))
+}
+```
+
+## 1. LODO
+
+```{r}
+for (feat in names(methods)) {
+  for (co in unique(cohort)) {
+    f = paste0("../output/melanoma_omics_features/Selection_", feat, "_", co, ".rds")
+    if (file.exists(f)) next
+    x = methods[[feat]]$input
+    tr = cohort != co
+    out = list(Feature = feat, Cohort = co)
+    for (arm in c("leak_free", "leaky_train")) {
+      out[[arm]] = run_arm(arm, methods[[feat]]$ff, x[tr, , drop = FALSE], response[tr], x[!tr, , drop = FALSE],
+                           response[!tr], cohort = cohort[tr])
+    }
+    saveRDS(out, f)
+  }
+}
+lodo = lapply(paste0("../output/melanoma_omics_features/Selection_", rep(names(methods), each = 6), "_", unique(cohort), ".rds"), readRDS)
+```
+
+Tables of all methods and held-out cohorts
+```{r}
+get_part = function(runs, part) {
+  bind_rows(lapply(runs, function(r) bind_rows(lapply(c("leak_free", "leaky_train"), function(a) {
+    cbind(Method = r$Feature, Cohort = r$Cohort, Arm = a, r[[a]][[part]])
+  }))))
+}
+lodo_grid = get_part(lodo, "grid")
+lodo_best = get_part(lodo, "best")
+lodo_summary = get_part(lodo, "summary")
+```
+
+|CV AUROC, Leakage - Leakage-free| of the same model and setting, mean over the grid then over the held-out cohorts.
+Settings are matched by their position in the grid (PAM thresholds and SVM sigma are computed from the features).
+```{r}
+within_model = function(grid, by) {
+  grid %>%
+    group_by(across(all_of(c(by, "Arm", "Model")))) %>% mutate(Index = row_number()) %>% ungroup() %>%
+    select(all_of(c(by, "Arm", "Model", "Index", "CV_AUROC"))) %>%
+    pivot_wider(names_from = Arm, values_from = CV_AUROC) %>%
+    filter(!is.na(leak_free), !is.na(leaky_train)) %>%
+    group_by(across(all_of(c(by, "Model")))) %>%
+    summarise(Abs_diff = mean(abs(leaky_train - leak_free)), .groups = "drop")
+}
+lodo_diff = within_model(lodo_grid, c("Method", "Cohort")) %>%
+  group_by(Method, Model) %>% summarise(Abs_diff = mean(Abs_diff), .groups = "drop")
+model_order = lodo_diff %>% group_by(Model) %>% summarise(m = mean(Abs_diff)) %>% arrange(m) %>% pull(Model)
+lodo_diff %>% group_by(Method) %>% summarise(Min = min(Abs_diff), Max = max(Abs_diff))
+```
+
+Figure: one panel per method, grey band behind every other model
+```{r Within_model_CV_LODO, fig.width = 12, fig.height = 8}
+bands = list(geom_tile(data = data.frame(Model = factor(model_order[c(TRUE, FALSE)], model_order)), aes(x = Model, y = 0),
+                       width = 1, height = Inf, fill = "grey92", inherit.aes = FALSE),
+             scale_x_discrete(limits = model_order))
+framed = theme(panel.border = element_rect(colour = "grey50", fill = NA, linewidth = 0.4), panel.spacing = unit(0.8, "lines"))
+
+ggplot(mutate(lodo_diff, Method = factor(method_names[Method], method_names)), aes(factor(Model, model_order), Abs_diff)) +
+  bands +
+  geom_col(fill = ARM_COLORS[["Leakage"]], width = 0.7) +
+  geom_hline(yintercept = 0, colour = "grey55", linewidth = 0.4) +
+  scale_y_continuous(breaks = c(0, 0.025, 0.05, 0.075), labels = c("0", "0.025", "0.05", "0.075"),
+                     expand = expansion(mult = c(0, 0.05))) +
+  coord_flip() +
+  facet_wrap(~ Method, ncol = 4) +
+  theme_paper(grid = "x") + framed +
+  labs(x = NULL, y = "|CV AUROC, Leakage - Leakage-free|\n(same model and hyperparameters; mean over the grid and the six held-out cohorts)")
+```
+
+Selected model (best CV AUROC) in each arm, its setting, and the CV AUROC gap to the second model
+```{r}
+logical_01 = function(s) gsub("=TRUE", "=1", gsub("=FALSE", "=0", s))
+lodo_best$Setting = sub("model=1,", "model=tree,", logical_01(lodo_best$Setting)) # C50 setting saved as a factor code
+gap = lodo_summary %>% group_by(Method, Cohort, Arm) %>% arrange(desc(CV_AUROC), .by_group = TRUE) %>%
+  summarise(Gap = CV_AUROC[1] - CV_AUROC[2], .groups = "drop")
+selected = lodo_summary %>% filter(Selected) %>% select(Method, Cohort, Arm, Model, CV_AUROC, Test_AUROC) %>%
+  left_join(lodo_best, by = c("Method", "Cohort", "Arm", "Model")) %>%
+  left_join(gap, by = c("Method", "Cohort", "Arm")) %>%
+  mutate(across(c(CV_AUROC, Test_AUROC, Gap), function(v) round(v, 3)),
+         Arm = ifelse(Arm == "leak_free", "Leakage-free", "Leakage")) %>%
+  pivot_wider(names_from = Arm, values_from = c(Model, Setting, CV_AUROC, Test_AUROC, Gap), names_glue = "{Arm}: {.value}") %>%
+  mutate(`Same model` = `Leakage-free: Model` == `Leakage: Model`, Method = method_names[Method]) %>%
+  select(Method, `Held-out cohort` = Cohort, starts_with("Leakage-free"), starts_with("Leakage:"), `Same model`) %>%
+  arrange(factor(Method, method_names), `Held-out cohort`)
+names(selected) = sub("Gap$", "CV AUROC gap to the second model",
+                      sub("Test_AUROC$", "Held-out AUROC", sub("CV_AUROC$", "CV AUROC", names(selected))))
+per_method = selected %>% group_by(Method) %>%
+  summarise(`Held-out cohorts with a different model` = sum(!`Same model`),
+            `Median gap, Leakage-free` = median(`Leakage-free: CV AUROC gap to the second model`),
+            `Median gap, Leakage` = median(`Leakage: CV AUROC gap to the second model`)) %>%
+  arrange(factor(Method, method_names))
+per_method
+median(gap$Gap)
+```
+
+## 2. Cohort size
+
+```{r}
+size_methods = c("PCA", "WGCNA", "multideconv")
+for (feat in size_methods) {
+  for (co in c("Hugo", "Riaz", "Liu")) {
+    f = paste0("../output/melanoma_omics_features/Cohort_", feat, "_", co, ".rds")
+    if (file.exists(f)) next
+    one = cohort == co
+    x = methods[[feat]]$input[one, , drop = FALSE]
+    y = response[one]
+    set.seed(123)
+    outer = integer(length(y))
+    for (cl in unique(y)) {
+      i = which(y == cl)
+      outer[i] = sample(rep(1:5, length.out = length(i)))
+    }
+    runs = list()
+    for (k in 1:5) {
+      tr = outer != k
+      for (arm in c("leak_free", "leaky_train")) {
+        runs[[paste0(arm, "_", k)]] = c(list(Arm = arm, Fold = k),
+                                        run_arm(arm, methods[[feat]]$ff, x[tr, , drop = FALSE], y[tr],
+                                                x[!tr, , drop = FALSE], y[!tr], inner = "kfold"))
+      }
+    }
+    saveRDS(list(Feature = feat, Cohort = co, N = length(y), Runs = runs), f)
+  }
+}
+size_runs = lapply(list.files("../output/melanoma_omics_features", "^Cohort_", full.names = TRUE), readRDS)
+size_grid = bind_rows(lapply(size_runs, function(r) bind_rows(lapply(r$Runs, function(u) {
+  cbind(Method = r$Feature, Cohort = paste0(r$Cohort, " (n = ", r$N, ")"), N = r$N, Arm = u$Arm, Fold = u$Fold, u$grid)
+}))))
+size_diff = within_model(size_grid, c("Method", "Cohort", "Fold")) %>% group_by(Method, Cohort, Model) %>%
+  summarise(Abs_diff = mean(Abs_diff), .groups = "drop")
+size_levels = unique(size_grid$Cohort[order(size_grid$N)])
+size_diff %>% group_by(Method, Cohort) %>% summarise(Mean = mean(Abs_diff), Max = max(Abs_diff), .groups = "drop")
+```
+
+Same figure, within each cohort (blank bars: CART in Hugo has a CV AUROC of 0.5 in both arms; C50 was excluded in Liu)
+```{r Within_model_CV_cohort_size, fig.width = 9.5, fig.height = 10}
+ggplot(mutate(size_diff, Method = factor(method_names[Method], method_names[size_methods]),
+              Cohort = factor(Cohort, size_levels)), aes(factor(Model, model_order), Abs_diff)) +
+  bands +
+  geom_col(fill = ARM_COLORS[["Leakage"]], width = 0.7) +
+  geom_hline(yintercept = 0, colour = "grey55", linewidth = 0.4) +
+  scale_y_continuous(breaks = c(0, 0.1, 0.2), labels = c("0", "0.1", "0.2"), expand = expansion(mult = c(0, 0.05))) +
+  coord_flip() +
+  facet_grid(Method ~ Cohort) +
+  theme_paper(grid = "x") + framed +
+  labs(x = NULL, y = "|CV AUROC, Leakage - Leakage-free|\n(same model and hyperparameters; mean over the grid and the five outer folds)")
+```
+
+Supplementary table
+```{r}
+bars = bind_rows(mutate(lodo_diff, Design = "LODO (six held-out cohorts)"),
+                 mutate(size_diff, Design = paste("Within", Cohort))) %>%
+  transmute(Design, Method = method_names[Method], Model, `Mean |CV AUROC, Leakage - Leakage-free|` = round(Abs_diff, 3))
+openxlsx::write.xlsx(list(`Selected models` = selected, `Per method` = per_method, `Within-model CV` = bars),
+                     "../Supplementary_material/melanoma_omics_features/Supplementary_Table_6.xlsx", overwrite = TRUE)
+```

@@ -1,0 +1,6 @@
+"Task","Model","Framework","CV_mean","CV_sd","Test","Best"
+"Classification","GLMNET","pipeML",0.849220238095238,0.0772337440446062,0.822549019607843,"alpha=0.25, lambda=0.0183"
+"Classification","RF","pipeML",0.895927197802198,0.0572485174602253,0.935294117647059,"mtry=12"
+"Classification","XGBoost","pipeML",0.915966575091575,0.0616238057491163,0.893137254901961,"nrounds=300, max_depth=3, eta=0.1, gamma=0, colsample_bytree=0.8, min_child_weight=1, subsample=0.8"
+"Survival","Cox PH","pipeML",0.598279489320943,0.0841351290745051,0.662756598240469,""
+"Survival","Penalized Cox","pipeML",0.607389630110224,0.0747247714693312,0.657869012707722,"penalty=1, mixture=0"

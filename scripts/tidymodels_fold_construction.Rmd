@@ -1,0 +1,86 @@
+---
+title: "R3 - Building omics features inside the folds with tidymodels"
+author: "Marcelo Hurtado"
+output: html_document
+knit: (function(input, ...) rmarkdown::render(input, output_dir = tempdir()))
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(message = FALSE, warning = FALSE)
+```
+
+In tidymodels, a feature learned from the data can be learned inside each resample only as a recipe step. Two omics
+analyses written as recipe steps (Supplementary File 1): genes selected by differential expression (limma) and WGCNA
+module eigengenes. We count the code each one needs (used by R5) and look at what tidymodels gives back.
+
+```{r}
+library(tidymodels)
+library(dplyr)
+steps_file = "../Supplementary_material/tidymodels_fold_construction/Supplementary_File_1_tidymodels_recipe_steps.R"
+source(steps_file)
+```
+
+Lines of code (non-blank, non-comment) of the analysis (needed in any framework) and of the code tidymodels needs to
+run it inside a recipe
+```{r}
+code_lines = function(names) {
+  exprs = parse(steps_file, keep.source = TRUE)
+  lines = unlist(lapply(seq_along(exprs), function(i) {
+    e = exprs[[i]]
+    if (is.call(e) && as.character(e[[1]]) %in% c("<-", "=") && as.character(e[[2]]) %in% names)
+      as.character(attr(exprs, "srcref")[[i]])
+  }))
+  sum(nzchar(trimws(lines)) & !grepl("^\\s*#", lines))
+}
+
+# S3 registration loop at the end of the file
+registration = readLines(steps_file)
+registration = registration[grep("^for \\(s in", registration):length(registration)]
+registration = sum(nzchar(trimws(registration)) & !grepl("^\\s*#", registration))
+
+tm_methods = function(s) c(paste0("step_", s), paste0("step_", s, "_new"),
+                           paste0(c("prep", "bake", "print", "tidy", "tunable", "required_pkgs"), ".step_", s))
+steps = list(DEG = list(analysis = c("deg_fit", "deg_project"), tidymodels = c(tm_methods("deg"), "deg_n_genes")),
+             WGCNA = list(analysis = c("wgcna_fit", "wgcna_project"),
+                          tidymodels = c(tm_methods("wgcna"), "wgcna_power", "wgcna_min_module_size",
+                                         "wgcna_merge_cut_height", "wgcna_deep_split")),
+             `Shared helpers` = list(analysis = c("top_variable", "limma_table"),
+                                     tidymodels = c("as_gene_matrix", "recipe_outcome", "swap_columns")))
+code = data.frame(Step = names(steps),
+                  Analysis = sapply(steps, function(s) code_lines(s$analysis)),
+                  Tidymodels = sapply(steps, function(s) code_lines(s$tidymodels)),
+                  Tidymodels_functions = sapply(steps, function(s) length(s$tidymodels)))
+code$Tidymodels[code$Step == "Shared helpers"] = code$Tidymodels[code$Step == "Shared helpers"] + registration
+code$Tidymodels_share = round(code$Tidymodels / (code$Analysis + code$Tidymodels), 2)
+rownames(code) = NULL
+code
+dir.create("../output/tidymodels_fold_construction", showWarnings = FALSE)
+write.csv(code, "../output/tidymodels_fold_construction/Code_per_step.csv", row.names = FALSE) # used by R5
+```
+
+What tidymodels gives back. Example: the DEG step on the Gide cohort, number of genes tuned with the penalty of a
+lasso model (5-fold CV)
+```{r}
+load("../input/dataInput_Melanoma.RData")
+gide = rownames(traitData)[traitData$Cohort == "Gide"]
+X = t(counts[, gide])
+X = X[, top_variable(X, 5000)]
+df = as.data.frame(X, check.names = FALSE)
+df$Response = factor(traitData[gide, "Response"], levels = c("R", "NR"))
+
+wf = workflow(recipe(Response ~ ., df) %>% step_deg(all_predictors(), n_genes = tune()),
+              logistic_reg(penalty = tune(), mixture = 1) %>% set_engine("glmnet"))
+grid = tidyr::crossing(n_genes = c(20, 50, 100), penalty = 10^seq(-3, 0, length = 5))
+set.seed(123)
+folds = vfold_cv(df, v = 5, strata = Response)
+set.seed(123)
+res = tune_grid(wf, folds, grid = grid, metrics = metric_set(roc_auc))
+res
+```
+
+The genes of the final model can be read only through the `tidy()` method written for the step
+```{r}
+best = select_best(res, metric = "roc_auc")
+final = fit(finalize_workflow(wf, best), df)
+tidy(extract_recipe(final), number = 1) %>% filter(selected)
+```

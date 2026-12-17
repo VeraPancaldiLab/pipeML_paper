@@ -1,0 +1,268 @@
+---
+title: "R1 - Published omics predictors lose much of their performance once data leakage is removed"
+author: "Marcelo Hurtado"
+output: html_document
+knit: (function(input, ...) rmarkdown::render(input, output_dir = tempdir()))
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(fig.path = "../Results/published_papers_analysis/", dev = "ragg_png", dpi = 300, message = FALSE, warning = FALSE)
+dir.create("../Results/published_papers_analysis", showWarnings = FALSE, recursive = TRUE)
+dir.create("../output/published_papers_analysis", showWarnings = FALSE, recursive = TRUE)
+```
+
+Leakage-free re-analysis of three published studies, compared with the published values
+(`input/published_studies.csv`). Results are saved in `output/published_papers_analysis/` (delete a file to recompute it).
+
+```{r}
+library(pipeML)
+library(dplyr)
+source("functions.R")
+options(timeout = 3600) # large downloads
+```
+
+## van 't Veer et al. 2002
+
+70 genes selected with the outcome of all 78 tumours, then leave-one-out accuracy (0.83). Leakage-free: nested CV,
+outer 5-fold stratified by outcome, inner 5-fold; the 70 genes are selected with limma inside the folds.
+
+Data (Bioconductor `cancerdata`, VEER1; log10 ratios, missing values set to 0)
+```{r}
+if (!file.exists("../input/vantVeer2002.rds")) {
+  data(VEER1, package = "cancerdata")
+  x = t(Biobase::exprs(VEER1))
+  x[is.na(x)] = 0
+  saveRDS(list(expr = x, response = as.character(Biobase::pData(VEER1)$class)), "../input/vantVeer2002.rds")
+}
+veer = readRDS("../input/vantVeer2002.rds")
+table(veer$response)
+```
+
+```{r}
+veer_file = "../output/published_papers_analysis/vantVeer2002.rds"
+if (!file.exists(veer_file)) {
+  x = veer$expr
+  y = veer$response
+  set.seed(123)
+  outer = integer(length(y))
+  for (cl in unique(y)) {
+    i = which(y == cl)
+    outer[i] = sample(rep(1:5, length.out = length(i)))
+  }
+  vantveer = data.frame()
+  for (k in 1:5) {
+    te = outer == k
+    set.seed(123)
+    fit = train_models(x[!te, ], target_var = y[!te], task_type = "classification", positive_class = "DM",
+                       metric = "AUROC", k_folds = 5, n_rep = 1, inner_cv = "kfold", batch_var = rep("vantVeer", sum(!te)),
+                       custom_features = prepare_deg_folds(method = "limma", n_genes = 70))
+    set.seed(123)
+    pred = compute_prediction(fit, x[te, ], y[te])
+    cm = pred$Confusion
+    vantveer = rbind(vantveer, data.frame(Fold = k, Model = fit$Model$method,
+                                          Test_Accuracy = (cm$TP + cm$TN) / (cm$TP + cm$TN + cm$FP + cm$FN)))
+  }
+  saveRDS(vantveer, veer_file)
+}
+vantveer = readRDS(veer_file)
+vantveer
+mean(vantveer$Test_Accuracy)
+```
+
+## Wang et al. 2020
+
+WGCNA on Riaz, module most correlated with response, its 13 hub genes, and the genes with single-gene AUROC > 0.6
+in Hugo; random forest trained and tested on Hugo (AUROC 0.75). Leakage-free: the same gene selection inside the
+folds of Riaz (5-fold CV), random forest, tested on Hugo. Hub genes: highest module membership.
+
+```{r}
+load("../input/dataInput_Melanoma.RData")
+wang_samples = rownames(traitData)[traitData$Cohort %in% c("Hugo", "Riaz")]
+table(traitData[wang_samples, "Cohort"], traitData[wang_samples, "Response"])
+```
+
+Gene selection of Wang 2020, learned on the training samples of each fold
+```{r}
+wang_folds = function(power = 6, n_genes = 5000, n_hub = 13, min_auc = 0.6) {
+  fold_features(
+    fit = function(x, y, power, n_genes, n_hub, min_auc) {
+      x = as.matrix(x)
+      x = x[, order(apply(x, 2, var), decreasing = TRUE)[1:min(n_genes, ncol(x))]]
+      cor = WGCNA::cor
+      net = WGCNA::blockwiseModules(x, power = power, networkType = "signed", TOMType = "signed",
+                                    minModuleSize = 30, numericLabels = TRUE, maxBlockSize = ncol(x) + 1,
+                                    saveTOMs = FALSE, verbose = 0)
+      me = net$MEs[, colnames(net$MEs) != "ME0", drop = FALSE]
+      best = colnames(me)[which.max(abs(stats::cor(me, as.numeric(y == "yes"))))]
+      genes = colnames(x)[net$colors == as.numeric(sub("ME", "", best))]
+      kme = abs(stats::cor(x[, genes], me[, best]))[, 1]
+      hub = names(sort(kme, decreasing = TRUE))[1:min(n_hub, length(genes))]
+      n1 = sum(y == "yes")
+      auc = sapply(hub, function(g) (sum(rank(x[, g])[y == "yes"]) - n1 * (n1 + 1) / 2) / (n1 * sum(y == "no")))
+      auc = pmax(auc, 1 - auc) # either direction
+      keep = hub[auc > min_auc]
+      if (length(keep) == 0) keep = hub[which.max(auc)]
+      list(features = x[, keep, drop = FALSE], genes = keep)
+    },
+    project = function(fitted, x) as.matrix(x)[, fitted$genes, drop = FALSE],
+    fixed = list(power = power, n_genes = n_genes, n_hub = n_hub, min_auc = min_auc))
+}
+```
+
+```{r}
+wang_file = "../output/published_papers_analysis/Wang2020.rds"
+if (!file.exists(wang_file)) {
+  riaz = rownames(traitData)[traitData$Cohort == "Riaz"]
+  hugo = rownames(traitData)[traitData$Cohort == "Hugo"]
+  set.seed(123)
+  fit = train_models(t(counts[, riaz]), target_var = traitData[riaz, "Response"], task_type = "classification",
+                     positive_class = "R", metric = "AUROC", k_folds = 5, n_rep = 1, inner_cv = "kfold",
+                     batch_var = traitData[riaz, "Cohort"], methods = "RF", custom_features = wang_folds())
+  set.seed(123)
+  pred = compute_prediction(fit, t(counts[, hugo]), traitData[hugo, "Response"])
+  saveRDS(data.frame(Model = fit$Model$method, CV_AUROC = mean(fit$Model$resample$AUROC),
+                     Test_AUROC = pred$Performance$Estimate[pred$Performance$Metric == "AUROC"],
+                     Genes = paste(fit$Custom_output$genes, collapse = ", ")), wang_file)
+}
+wang = readRDS(wang_file)
+wang
+```
+
+## Chen et al. 2024
+
+Five cohorts merged (Braun, Mariathasan, Liu, Gide, Riaz), ComBat on all patients, random 8:2 split, naive Bayes on
+the LM.SIG genes (validation AUROC 0.73). Leakage-free: ComBat learned on the training samples (and inside the inner
+folds) only; 5 random 8:2 splits stratified by response and cohort; inner leave-one-cohort-out.
+
+LM.SIG genes (Chen 2024, Table S12)
+```{r}
+if (!file.exists("../input/LM_SIG_genes.txt")) {
+  f = file.path(tempdir(), "Chen2024_tables.xlsx")
+  download.file(paste0("https://static-content.springer.com/esm/art%3A10.1186%2Fs13046-024-03042-7/",
+                       "MediaObjects/13046_2024_3042_MOESM2_ESM.xlsx"), f, mode = "wb")
+  genes = openxlsx::read.xlsx(f, sheet = "Table S12")[-1, 1]
+  writeLines(trimws(gsub("﻿", "", genes)), "../input/LM_SIG_genes.txt")
+}
+lm_sig = readLines("../input/LM_SIG_genes.txt")
+```
+
+Braun 2020 (renal cancer, nivolumab arm), normalized expression as published
+```{r}
+if (!file.exists("../input/Braun2020.rds")) {
+  f = file.path(tempdir(), "Braun2020_tables.xlsx")
+  download.file(paste0("https://static-content.springer.com/esm/art%3A10.1038%2Fs41591-020-0839-y/",
+                       "MediaObjects/41591_2020_839_MOESM2_ESM.xlsx"), f, mode = "wb")
+  cl = openxlsx::read.xlsx(f, sheet = "S1_Clinical_and_Immune_Data", startRow = 2)
+  cl = cl[cl$Arm == "NIVOLUMAB" & !is.na(cl$RNA_ID), ]
+  ex = openxlsx::read.xlsx(f, sheet = "S4A_RNA_Expression", startRow = 2)
+  ex = ex[!duplicated(ex$gene_name), ]
+  rownames(ex) = ex$gene_name
+  ex = as.matrix(ex[, cl$RNA_ID])
+  mode(ex) = "numeric"
+  saveRDS(list(expr = t(ex), response = ifelse(cl$ORR %in% c("CR", "CRPR", "PR"), "R", "NR")), "../input/Braun2020.rds")
+}
+```
+
+Mariathasan 2018 (bladder cancer, 348 patients of IMvigor210CoreBiologies 1.0.1), raw counts to log2(TPM + 1)
+```{r}
+if (!file.exists("../input/Mariathasan2018.rds")) {
+  f = file.path(tempdir(), "IMvigor210CoreBiologies_1.0.1.tar.gz")
+  download.file("http://research-pub.gene.com/IMvigor210CoreBiologies/packageVersions/IMvigor210CoreBiologies_1.0.1.tar.gz",
+                f, mode = "wb")
+  untar(f, files = "IMvigor210CoreBiologies/data/cds.RData", exdir = tempdir())
+  e = new.env()
+  load(file.path(tempdir(), "IMvigor210CoreBiologies/data/cds.RData"), envir = e)
+  # DESeq CountDataSet: slots read directly (DESeq is no longer available)
+  raw = get("counts", attr(e$cds, "assayData"))
+  pheno = attr(attr(e$cds, "phenoData"), "data")
+  feat = attr(attr(e$cds, "featureData"), "data")
+  keep = !is.na(feat$symbol) & !duplicated(feat$symbol) & !is.na(feat$length)
+  raw = raw[keep, ]
+  rownames(raw) = feat$symbol[keep]
+  rate = raw / feat$length[keep]
+  tpm = t(t(rate) / colSums(rate)) * 1e6
+  saveRDS(list(expr = t(log2(tpm + 1)),
+               response = ifelse(pheno[["Best Confirmed Overall Response"]] %in% c("CR", "PR"), "R", "NR")),
+          "../input/Mariathasan2018.rds")
+}
+```
+
+Merged cohorts on the LM.SIG genes (old gene names renamed; the 4 MT- genes are missing)
+```{r}
+rename_genes = function(x) {
+  old_names = c(APOA1BP = "NAXE", TMEM5 = "RXYLT1", C17orf89 = "NDUFAF8")
+  old = intersect(names(old_names), colnames(x))
+  old = old[!old_names[old] %in% colnames(x)]
+  colnames(x)[match(old, colnames(x))] = old_names[old]
+  x
+}
+mel = rownames(traitData)[traitData$Cohort %in% c("Liu", "Gide", "Riaz")]
+sets = list(Braun = readRDS("../input/Braun2020.rds"), Mariathasan = readRDS("../input/Mariathasan2018.rds"),
+            Melanoma = list(expr = t(counts[, mel]), response = traitData[mel, "Response"]))
+sets = lapply(sets, function(d) { d$expr = rename_genes(d$expr); d })
+genes = intersect(lm_sig, Reduce(intersect, lapply(sets, function(d) colnames(d$expr))))
+chen_x = do.call(rbind, lapply(sets, function(d) d$expr[, genes]))
+chen_y = unlist(lapply(sets, function(d) d$response))
+chen_cohort = c(rep("Braun", nrow(sets$Braun$expr)), rep("Mariathasan", nrow(sets$Mariathasan$expr)),
+                traitData[mel, "Cohort"])
+length(genes)
+table(chen_cohort, chen_y)
+```
+
+```{r}
+chen_file = "../output/published_papers_analysis/Chen2024.rds"
+if (!file.exists(chen_file)) {
+  chen = data.frame()
+  for (s in 1:5) {
+    set.seed(123 + s)
+    tr = unlist(lapply(split(seq_along(chen_y), paste(chen_y, chen_cohort)),
+                       function(i) i[sample.int(length(i), round(0.8 * length(i)))]))
+    te = setdiff(seq_along(chen_y), tr)
+    set.seed(123)
+    fit = train_models(chen_x[tr, ], target_var = chen_y[tr], task_type = "classification", positive_class = "R",
+                       metric = "AUROC", batch_var = chen_cohort[tr], inner_cv = "leave_one_cohort_out",
+                       scaling = "combat", methods = "NAIVE_BAYES")
+    # ComBat of the validation samples needs their cohorts
+    fit$Model$Test_features$fun = function(co, test) pipeML:::prepare_test_features(test, co, chen_cohort[te])
+    set.seed(123)
+    pred = compute_prediction(fit, chen_x[te, ], chen_y[te])
+    chen = rbind(chen, data.frame(Split = s, CV_AUROC = mean(fit$Model$resample$AUROC),
+                                  Test_AUROC = pred$Performance$Estimate[pred$Performance$Metric == "AUROC"]))
+  }
+  saveRDS(chen, chen_file)
+}
+chen = readRDS(chen_file)
+chen
+mean(chen$Test_AUROC)
+```
+
+## Table 1 and Figure 1
+
+```{r}
+studies = read.csv("../input/published_studies.csv")
+studies$Leakage_free = c(vantVeer2002 = mean(vantveer$Test_Accuracy), Wang2020 = wang$Test_AUROC,
+                         Chen2024 = mean(chen$Test_AUROC))[studies$Study]
+table1 = studies %>% transmute(Citation, Data, Leak_step, Metric = Reported_metric, Published = Reported_value,
+                               Leakage_free = round(Leakage_free, 2))
+write.csv(table1, "../output/published_papers_analysis/Table1.csv", row.names = FALSE)
+knitr::kable(table1)
+```
+
+```{r Figure1_published_vs_leakage_free, fig.width = 6, fig.height = 3.8}
+labels = c(vantVeer2002 = "van 't Veer 2002\nGene selection\n(accuracy)", Wang2020 = "Wang 2020\nWGCNA hub genes\n(AUROC)",
+           Chen2024 = "Chen 2024\nLM.SIG, ComBat\n(AUROC)")
+fig = rbind(data.frame(Label = labels[studies$Study], Method = "Published", Value = studies$Reported_value),
+            data.frame(Label = labels[studies$Study], Method = "Leakage-free (re-analysis)", Value = studies$Leakage_free))
+fig$Label = factor(fig$Label, labels)
+fig$Method = factor(fig$Method, c("Published", "Leakage-free (re-analysis)"))
+
+ggplot(fig, aes(Label, Value, fill = Method)) +
+  geom_col(position = position_dodge(width = 0.8), width = 0.75, colour = "white", linewidth = 0.4) +
+  geom_text(aes(label = sprintf("%.2f", Value)), position = position_dodge(width = 0.8), vjust = -0.5, size = 3,
+            colour = "grey20") +
+  scale_fill_manual(values = c("Published" = unname(ARM_COLORS["Leakage"]),
+                               "Leakage-free (re-analysis)" = unname(ARM_COLORS["Leakage-free"]))) +
+  scale_y_continuous(limits = c(0, 1.05), breaks = seq(0, 1, 0.25), expand = c(0, 0)) +
+  labs(x = NULL, y = "Performance (metric reported by the paper)", fill = NULL) +
+  theme_paper()
+```

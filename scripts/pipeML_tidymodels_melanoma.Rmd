@@ -1,0 +1,260 @@
+---
+title: "R5 - Comparison with tidymodels"
+author: "Marcelo Hurtado"
+output: html_document
+knit: (function(input, ...) rmarkdown::render(input, output_dir = tempdir()))
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(fig.path = "../Results/pipeML_tidymodels_melanoma/", dev = "ragg_png", dpi = 300, message = FALSE, warning = FALSE)
+dir.create("../Results/pipeML_tidymodels_melanoma", showWarnings = FALSE, recursive = TRUE)
+dir.create("../output/pipeML_tidymodels_melanoma", showWarnings = FALSE, recursive = TRUE)
+```
+
+The melanoma LODO (inner leave-one-cohort-out, GSVA, K-medoids or WGCNA features built inside the folds) run with
+pipeML and tidymodels, with the same feature code, models and grids. Compared: CV AUROC, feature builds and
+runtime, the code for the omics features of R3, and joint tuning of WGCNA and GLMNET (Hugo). Everything runs
+sequentially. Results are saved in `output/pipeML_tidymodels_melanoma/` (delete a file to recompute it).
+
+```{r}
+library(pipeML)
+library(dplyr)
+library(tidymodels)
+library(workflowsets)
+source("functions.R")
+n_genes = 5000
+feature_sets = c("GSVA", "KMedoids", "WGCNA")
+pipeml_methods = c("GLMNET", "LASSO", "XGboost") # models available in both frameworks with the same grids
+```
+
+Data
+```{r}
+load("../input/dataInput_Melanoma.RData")
+make_df = function(samples) {
+  df = as.data.frame(t(counts[, samples]), check.names = FALSE)
+  df$Response = factor(traitData[samples, "Response"], levels = c("R", "NR"))
+  df$Cohort = traitData[samples, "Cohort"]
+  df$strata = interaction(df$Cohort, df$Response, drop = TRUE)
+  df
+}
+loco_folds = function(df) group_vfold_cv(df, group = Cohort, v = length(unique(df$Cohort))) # one fold per cohort
+```
+
+tidymodels models, grids (pipeML defaults) and recipes
+```{r}
+lambda_grid = 10^seq(-3, 0, length = 20)
+tm_models = list(
+  GLMNET = logistic_reg(penalty = tune(), mixture = tune()) %>% set_engine("glmnet"),
+  LASSO = logistic_reg(penalty = tune(), mixture = 1) %>% set_engine("glmnet"),
+  XGboost = boost_tree(trees = tune(), tree_depth = tune(), learn_rate = tune(), loss_reduction = 0, min_n = 1,
+                       sample_size = 0.8) %>%
+    set_engine("xgboost", counts = FALSE, colsample_bytree = 0.8) %>% set_mode("classification"))
+tm_grids = list(
+  GLMNET = expand.grid(penalty = lambda_grid, mixture = c(0.25, 0.5, 0.75)),
+  LASSO = expand.grid(penalty = lambda_grid),
+  XGboost = expand.grid(trees = c(100, 300, 500), tree_depth = c(3, 6, 9), learn_rate = c(0.01, 0.1, 0.3)))
+
+tm_recipe = function(train_df, feat) {
+  rec = recipe(Response ~ ., data = train_df) %>% update_role(Cohort, strata, new_role = "id")
+  switch(feat,
+         GSVA = rec %>% step_gsva_kegg(all_predictors(), n_genes = n_genes),
+         KMedoids = rec %>% step_kmedoids(all_predictors(), k = 50, n_genes = n_genes),
+         WGCNA = rec %>% step_wgcna(all_predictors(), power = 6, n_genes = n_genes))
+}
+
+# Tunes every model, selects the best by mean CV AUROC, refits it and predicts the test samples
+run_tidymodels = function(train_df, test_df, rec, folds, models = names(tm_models)) {
+  wf_set = workflow_set(preproc = list(feat = rec), models = tm_models[models])
+  for (m in models) wf_set = option_add(wf_set, grid = tm_grids[[m]], id = paste0("feat_", m))
+  wf_res = workflow_map(wf_set, "tune_grid", resamples = folds, metrics = metric_set(roc_auc), verbose = FALSE)
+  best_id = rank_results(wf_res, rank_metric = "roc_auc", select_best = TRUE)$wflow_id[1]
+  tuned = extract_workflow_set_result(wf_res, best_id)
+  best = select_best(tuned, metric = "roc_auc")
+  cv = collect_metrics(tuned, summarize = FALSE) %>% filter(.config == best$.config)
+  final = finalize_workflow(extract_workflow(wf_res, best_id), best) %>% fit(train_df)
+  prob = predict(final, test_df, type = "prob")$.pred_R
+  list(model = sub("feat_", "", best_id), cv_auroc = cv$.estimate, test_auroc = roc_auc_vec(test_df$Response, prob))
+}
+```
+
+## LODO with both frameworks
+
+```{r}
+comparison_file = "../output/pipeML_tidymodels_melanoma/Tidymodels_comparison.RData"
+if (!file.exists(comparison_file)) {
+  comparison = list()
+  for (cohort in unique(traitData$Cohort)) {
+    train_samples = rownames(traitData)[traitData$Cohort != cohort]
+    test_samples = rownames(traitData)[traitData$Cohort == cohort]
+    train_df = make_df(train_samples)
+    test_df = make_df(test_samples)
+    for (feat in feature_sets) {
+      # pipeML
+      timer = new.env()
+      ff = switch(feat,
+                  GSVA = gsva_folds(n_genes = n_genes, timer = timer),
+                  KMedoids = kmedoids_folds(k = 50, n_genes = n_genes, timer = timer),
+                  WGCNA = wgcna_folds(power = 6, n_genes = n_genes, timer = timer))
+      set.seed(123)
+      t_pipeml = system.time({
+        res = train_models(t(counts[, train_samples]), target_var = traitData[train_samples, "Response"],
+                           task_type = "classification", positive_class = "R", metric = "AUROC",
+                           inner_cv = "leave_one_cohort_out", batch_var = traitData[train_samples, "Cohort"],
+                           methods = pipeml_methods, custom_features = ff)
+        pred = compute_prediction(res, t(counts[, test_samples]), traitData[test_samples, "Response"])
+      })[["elapsed"]]
+      # tidymodels
+      rm(list = ls(recipe_calls), envir = recipe_calls)
+      set.seed(123)
+      folds = loco_folds(train_df)
+      t_tm = system.time(tm <- run_tidymodels(train_df, test_df, tm_recipe(train_df, feat), folds))[["elapsed"]]
+      tm_calls = as.list(recipe_calls)
+      comparison[[paste0(cohort, "_", feat)]] = list(
+        cohort = cohort, feature = feat,
+        pipeml = list(model = res$Model$method, cv_auroc = res$Model$resample$AUROC,
+                      test_auroc = pred$Performance$Estimate[pred$Performance$Metric == "AUROC"],
+                      runtime_s = t_pipeml, feature_builds = timer$fit_calls, projections = timer$project_calls),
+        tidymodels = c(tm, list(runtime_s = t_tm,
+                                feature_builds = sum(unlist(tm_calls[grep("_prep$", names(tm_calls))])),
+                                projections = sum(unlist(tm_calls[grep("_bake$", names(tm_calls))])))))
+    }
+  }
+  save(comparison, file = comparison_file)
+}
+load(comparison_file)
+
+lodo = bind_rows(lapply(comparison, function(x) {
+  bind_rows(lapply(c(pipeML = "pipeml", tidymodels = "tidymodels"), function(fw) {
+    r = x[[fw]]
+    data.frame(Framework = names(which(c(pipeML = "pipeml", tidymodels = "tidymodels") == fw)),
+               Held_out_cohort = x$cohort, Features = x$feature, Model = r$model, CV_AUROC = mean(r$cv_auroc),
+               Held_out_AUROC = r$test_auroc, Runtime_min = r$runtime_s / 60, Feature_builds = r$feature_builds,
+               Projections = r$projections)
+  }))
+}))
+lodo
+```
+
+Same CV AUROC in both frameworks (one point per held-out cohort and feature set)
+```{r Same_AUROC_in_both_frameworks, fig.width = 3.6, fig.height = 3.8}
+same = lodo %>% select(Held_out_cohort, Features, Framework, CV_AUROC) %>%
+  tidyr::pivot_wider(names_from = Framework, values_from = CV_AUROC)
+summary(abs(same$pipeML - same$tidymodels))
+
+ggplot(same, aes(pipeML, tidymodels, colour = Features, shape = Features)) +
+  geom_abline(linetype = "dashed", colour = "grey55", linewidth = 0.4) +
+  geom_point(size = 2.2, alpha = 0.9) +
+  scale_colour_manual(values = FEATURE_COLORS) +
+  scale_shape_manual(values = FEATURE_SHAPES) +
+  coord_equal(xlim = c(0.45, 0.75), ylim = c(0.45, 0.75)) +
+  labs(x = "CV AUROC, pipeML", y = "CV AUROC, tidymodels", colour = NULL, shape = NULL) +
+  theme_paper(grid = "xy")
+```
+
+Feature builds and runtime per held-out cohort
+```{r Feature_builds_and_runtime, fig.width = 4, fig.height = 3.4}
+lodo %>% group_by(Framework, Features) %>%
+  summarise(Feature_builds = mean(Feature_builds), Median_runtime_min = median(Runtime_min), .groups = "drop")
+lodo %>% group_by(Framework) %>% summarise(Total_runtime_min = sum(Runtime_min))
+
+ggplot(lodo, aes(Features, Runtime_min, colour = Framework)) +
+  stat_summary(fun = median, geom = "crossbar", width = 0.5, linewidth = 0.4, position = position_dodge(0.7)) +
+  geom_point(position = position_jitterdodge(jitter.width = 0.15, dodge.width = 0.7, seed = 1), size = 1.4, alpha = 0.8) +
+  scale_colour_manual(values = FRAMEWORK_COLORS) +
+  scale_y_continuous(limits = c(0, NA), expand = expansion(mult = c(0, 0.05))) +
+  labs(x = NULL, y = "Runtime per held-out cohort (min)", colour = NULL) +
+  theme_paper()
+```
+
+Feature builds and runtime vs number of models (WGCNA, held-out Hugo cohort)
+```{r}
+scan_file = "../output/pipeML_tidymodels_melanoma/Tidymodels_model_scan.csv"
+if (!file.exists(scan_file)) {
+  scan_train = rownames(traitData)[traitData$Cohort != "Hugo"]
+  scan_test = rownames(traitData)[traitData$Cohort == "Hugo"]
+  model_scan = data.frame()
+  for (m in 1:3) {
+    timer = new.env()
+    set.seed(123)
+    t_p = system.time(
+      train_models(t(counts[, scan_train]), target_var = traitData[scan_train, "Response"],
+                   task_type = "classification", positive_class = "R", metric = "AUROC",
+                   inner_cv = "leave_one_cohort_out", batch_var = traitData[scan_train, "Cohort"],
+                   methods = pipeml_methods[1:m], custom_features = wgcna_folds(power = 6, n_genes = n_genes, timer = timer))
+    )[["elapsed"]]
+    rm(list = ls(recipe_calls), envir = recipe_calls)
+    set.seed(123)
+    scan_df = make_df(scan_train)
+    t_t = system.time(run_tidymodels(scan_df, make_df(scan_test), tm_recipe(scan_df, "WGCNA"), loco_folds(scan_df),
+                                     models = names(tm_models)[1:m]))[["elapsed"]]
+    model_scan = rbind(model_scan, data.frame(N_models = m, Framework = c("pipeML", "tidymodels"),
+                                              WGCNA_builds = c(timer$fit_calls, recipe_calls$wgcna_prep),
+                                              Runtime_min = c(t_p, t_t) / 60))
+  }
+  write.csv(model_scan, scan_file, row.names = FALSE)
+}
+model_scan = read.csv(scan_file)
+model_scan
+```
+
+## Joint tuning of WGCNA and GLMNET (Hugo, 5-fold CV repeated 10 times; 4 WGCNA configurations x 60 GLMNET settings)
+
+```{r}
+tune_file = "../output/pipeML_tidymodels_melanoma/Tidymodels_joint_tuning.csv"
+if (!file.exists(tune_file)) {
+  hugo = rownames(traitData)[traitData$Cohort == "Hugo"]
+  hugo_df = make_df(hugo)
+  wgcna_grid = expand.grid(power = c(6, 8), minModuleSize = c(20, 50), mergeCutHeight = 0.25, deepSplit = 2)
+  # pipeML
+  timer_tune = new.env()
+  set.seed(123)
+  t_pipeml_tune = system.time(
+    res_tune <- train_models(t(counts[, hugo]), target_var = traitData[hugo, "Response"], task_type = "classification",
+                             positive_class = "R", metric = "AUROC", k_folds = 5, n_rep = 10, methods = "GLMNET",
+                             custom_features = wgcna_folds(TOMType = "signed", n_genes = n_genes, timer = timer_tune,
+                                                           tunable = as.list(lapply(wgcna_grid, unique))))
+  )[["elapsed"]]
+  # tidymodels
+  rm(list = ls(recipe_calls), envir = recipe_calls)
+  rec_tune = recipe(Response ~ ., data = hugo_df) %>% update_role(Cohort, strata, new_role = "id") %>%
+    step_wgcna(all_predictors(), TOMType = "signed", n_genes = n_genes, power = tune(), minModuleSize = tune(),
+               mergeCutHeight = tune(), deepSplit = tune())
+  wf_tune = workflow() %>% add_recipe(rec_tune) %>% add_model(tm_models$GLMNET)
+  set.seed(123)
+  folds_hugo = vfold_cv(hugo_df, v = 5, repeats = 10, strata = Response)
+  t_tm_tune = system.time(
+    tm_tune <- tune_grid(wf_tune, resamples = folds_hugo, metrics = metric_set(roc_auc),
+                         grid = tidyr::crossing(tm_grids$GLMNET, wgcna_grid))
+  )[["elapsed"]]
+  joint_tuning = data.frame(Framework = c("pipeML", "tidymodels"),
+                            Best_CV_AUROC = c(max(res_tune$Model$results$Mean_AUROC),
+                                              show_best(tm_tune, metric = "roc_auc", n = 1)$mean),
+                            Runtime_min = c(t_pipeml_tune, t_tm_tune) / 60,
+                            WGCNA_builds = c(timer_tune$fit_calls, recipe_calls$wgcna_prep))
+  write.csv(joint_tuning, tune_file, row.names = FALSE)
+}
+joint_tuning = read.csv(tune_file)
+joint_tuning
+```
+
+## Code for the omics features of R3 (DEG, WGCNA)
+
+tidymodels: the analysis and the recipe step around it (Supplementary File 1, shared helpers split over the two
+steps); pipeML: one call of its prebuilt function.
+```{r}
+code_r3 = read.csv("../output/tidymodels_fold_construction/Code_per_step.csv")
+shared = code_r3[code_r3$Step == "Shared helpers", ]
+r3 = code_r3[match(c("DEG", "WGCNA"), code_r3$Step), ]
+code = data.frame(Features = rep(c("DEG", "WGCNA"), 2), Framework = rep(c("tidymodels recipe step", "pipeML prebuilt"), each = 2),
+                  Analysis_lines = c(round(r3$Analysis + shared$Analysis / 2), 0, 0),
+                  Framework_lines = c(round(r3$Tidymodels + shared$Tidymodels / 2), 1, 1))
+code
+```
+
+Supplementary table
+```{r}
+r3d = function(d) mutate(d, across(where(is.double), function(v) round(v, 3)))
+openxlsx::write.xlsx(list(`LODO` = r3d(lodo), `Model scan` = r3d(model_scan), `Joint tuning` = r3d(joint_tuning),
+                          `Code` = code),
+                     "../Supplementary_material/pipeML_tidymodels_melanoma/Supplementary_Table_5.xlsx", overwrite = TRUE)
+```

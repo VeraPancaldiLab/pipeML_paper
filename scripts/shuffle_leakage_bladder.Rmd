@@ -1,0 +1,117 @@
+---
+title: "R2 - Leakage creates signal from noise (shuffled labels)"
+author: "Marcelo Hurtado"
+output: html_document
+knit: (function(input, ...) rmarkdown::render(input, output_dir = tempdir()))
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(fig.path = "../Results/shuffle_leakage_bladder/", dev = "ragg_png", dpi = 300, message = FALSE, warning = FALSE)
+dir.create("../Results/shuffle_leakage_bladder", showWarnings = FALSE, recursive = TRUE)
+dir.create("../output/shuffle_leakage_bladder", showWarnings = FALSE, recursive = TRUE)
+```
+
+Bladder cancer patients treated with atezolizumab (Mariathasan et al. 2018, CR vs PD, raw counts). The response is
+shuffled, so no gene can predict it. Features: differentially expressed genes (limma-voom), selected inside the CV
+folds (Leakage-free) or on all samples before splitting (Leakage). Outer stratified 5-fold, inner 5-fold. One result
+file per shuffle in `output/shuffle_leakage_bladder/` (existing files are skipped).
+
+```{r}
+library(pipeML)
+library(dplyr)
+source("functions.R")
+future::plan(future::multisession, workers = 2)
+n_shuffles = 5
+```
+
+Data: raw counts (genes without counts removed) and response
+```{r}
+counts = read.csv("../input/raw_counts_Mariathasan.csv", row.names = 1, check.names = FALSE)
+clinical = read.csv("../input/ClinicalData_Mariathasan.csv", row.names = 1, check.names = FALSE)
+samples = intersect(colnames(counts), rownames(clinical)[!is.na(clinical$binaryResponse)])
+x = t(as.matrix(counts[, samples]))
+x = x[, colSums(x) > 0]
+y = ifelse(clinical[samples, "binaryResponse"] == "CR/PR", "R", "NR")
+dim(x)
+table(y)
+```
+
+Nested CV of one shuffle. Leakage: genes selected on all samples (training and held-out) before the CV.
+```{r}
+fit_models = function(x, y, custom = NULL) {
+  set.seed(123)
+  train_models(x, target_var = y, task_type = "classification", positive_class = "R", metric = "AUROC",
+               k_folds = 5, n_rep = 1, batch_var = rep("Cohort1", nrow(x)), inner_cv = "kfold",
+               custom_features = custom, impute = "median")
+}
+
+result_row = function(fold, arm, res, pred) {
+  auroc = pred$Performance[pred$Performance$Metric == "AUROC", ]
+  data.frame(Fold = fold, Arm = arm, Model = res$Model$method, CV_AUROC = mean(res$Model$resample$AUROC),
+             Test_AUROC = auroc$Estimate, Chance_pvalue = auroc$Chance_pvalue)
+}
+
+run_shuffle = function(y_null) {
+  set.seed(123)
+  outer = integer(length(y_null))
+  for (cl in unique(y_null)) {
+    i = which(y_null == cl)
+    outer[i] = sample(rep(1:5, length.out = length(i)))
+  }
+  rows = data.frame()
+  for (k in 1:5) {
+    te = outer == k
+    # Leakage-free
+    res = fit_models(x[!te, ], y_null[!te], custom = prepare_deg_folds(method = "voom"))
+    set.seed(123)
+    pred = compute_prediction(res, x[te, ], y_null[te])
+    rows = rbind(rows, result_row(k, "Leakage-free", res, pred))
+    # Leakage
+    x_all = rbind(x[!te, ], x[te, ])
+    learned = learn_features(prepare_deg_folds(method = "voom"), x_all, c(y_null[!te], y_null[te]), "R",
+                             c(rep("Cohort1", sum(!te)), rep("Cohort1_test", sum(te))))
+    train_rows = 1:sum(!te)
+    res = fit_models(learned$features[train_rows, , drop = FALSE], y_null[!te])
+    set.seed(123)
+    pred = compute_prediction(res, learned$features[-train_rows, , drop = FALSE], y_null[te])
+    rows = rbind(rows, result_row(k, "Leakage", res, pred))
+  }
+  rows
+}
+```
+
+Run
+```{r}
+for (s in 1:n_shuffles) {
+  f = paste0("../output/shuffle_leakage_bladder/DEG_shuffle", s, ".rds")
+  if (file.exists(f)) next
+  set.seed(1000 + s)
+  saveRDS(cbind(Shuffle = s, run_shuffle(sample(y))), f)
+}
+r2 = bind_rows(lapply(list.files("../output/shuffle_leakage_bladder", "^DEG_shuffle", full.names = TRUE), readRDS))
+r2$Arm = factor(r2$Arm, c("Leakage-free", "Leakage"))
+```
+
+CV and held-out AUROC under shuffled labels (one point per outer fold and shuffle)
+```{r AUROC_under_shuffled_labels, fig.width = 4.2, fig.height = 3.5}
+d = rbind(data.frame(Arm = r2$Arm, Set = "CV", AUROC = r2$CV_AUROC),
+          data.frame(Arm = r2$Arm, Set = "Held-out", AUROC = r2$Test_AUROC))
+ggplot(d, aes(Set, AUROC, colour = Arm)) +
+  geom_hline(yintercept = 0.5, linetype = "dashed", colour = "grey55", linewidth = 0.4) +
+  geom_boxplot(outlier.shape = NA, width = 0.55, linewidth = 0.4, fill = NA) +
+  ggbeeswarm::geom_quasirandom(width = 0.15, size = 1.2, alpha = 0.7) +
+  facet_wrap(~ Arm) +
+  scale_colour_manual(values = ARM_COLORS) +
+  scale_y_continuous(breaks = seq(0, 1, 0.25)) +
+  coord_cartesian(ylim = c(0, 1)) +
+  labs(x = NULL, y = "AUROC with shuffled labels", colour = NULL) +
+  theme_paper() +
+  theme(strip.text = element_blank())
+```
+
+Mean AUROC and how often the held-out AUROC is better than chance (permutation p < 0.05)
+```{r}
+r2 %>% group_by(Arm) %>%
+  summarise(CV_AUROC = mean(CV_AUROC), Held_out_AUROC = mean(Test_AUROC),
+            Significant = sum(Chance_pvalue < 0.05), n = n())
+```

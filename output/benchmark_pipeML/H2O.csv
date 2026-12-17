@@ -1,0 +1,5 @@
+"Task","Model","Framework","CV_mean","CV_sd","Test","Best"
+"Classification","GLMNET","H2O",0.8385235706,0.0721568358748225,0.826470588235294,"alpha=0.25, lambda=0.0379"
+"Classification","RF","H2O",0.8898001538,0.0662279885822774,0.942156862745098,"mtries=12"
+"Classification","XGBoost","H2O",0.9132823254,0.048221498299066,0.905882352941176,"ntrees=300, max_depth=6, learn_rate=0.1"
+"Survival","Cox PH","H2O",0.597389836525292,0.0848786371771477,0.662756598240469,""

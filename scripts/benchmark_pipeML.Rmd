@@ -1,0 +1,337 @@
+---
+title: "R4 - pipeML gives the same performance as established machine learning frameworks"
+author: "Marcelo Hurtado"
+output: html_document
+knit: (function(input, ...) rmarkdown::render(input, output_dir = tempdir()))
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(fig.path = "../Results/benchmark_pipeML/", dev = "ragg_png", dpi = 300, message = FALSE, warning = FALSE)
+dir.create("../Results/benchmark_pipeML", showWarnings = FALSE, recursive = TRUE)
+dir.create("../output/benchmark_pipeML", showWarnings = FALSE, recursive = TRUE)
+```
+
+pipeML vs tidymodels, H2O and scikit-learn / scikit-survival. Classification: Sonar (GLMNET, RF, XGBoost). Survival:
+lung (Cox PH, penalized Cox; H2O has only Cox PH). Same 70/30 split and the same grids (pipeML defaults) in every
+framework, 5-fold CV repeated 10 times on the training set, best configuration refitted and evaluated on the test
+set. Each framework draws its own folds. One result file per framework in `output/benchmark_pipeML/`.
+
+```{r}
+library(pipeML)
+library(dplyr)
+library(tidymodels)
+library(censored)
+source("functions.R")
+k_folds = 5
+n_rep = 10
+seed = 123
+```
+
+Data: stratified 70/30 splits
+```{r}
+data(Sonar, package = "mlbench")
+cls = data.frame(Sonar[, 1:60], target = ifelse(Sonar$Class == "M", 1, 0))
+set.seed(seed)
+cls_split = rsample::initial_split(cls, prop = 0.7, strata = target)
+cls_train = rsample::training(cls_split)
+cls_test = rsample::testing(cls_split)
+cls_features = setdiff(colnames(cls), "target")
+
+surv = pipeML::data_example_survival
+surv = data.frame(surv[, setdiff(colnames(surv), c("time", "status"))], time = surv$time, event = surv$status)
+set.seed(seed)
+surv_split = rsample::initial_split(surv, prop = 0.7, strata = event)
+surv_train = rsample::training(surv_split)
+surv_test = rsample::testing(surv_split)
+surv_features = setdiff(colnames(surv), c("time", "event"))
+
+c(classification_train = nrow(cls_train), classification_test = nrow(cls_test),
+  survival_train = nrow(surv_train), survival_test = nrow(surv_test))
+```
+
+Hyperparameter grids of pipeML, used by every framework
+```{r}
+glmnet_grid = pipeML:::get_tune_grid("glmnet", cls_train)
+xgb_grid = pipeML:::get_tune_grid("xgbTree", cls_train)
+coxnet = pipeML:::get_default_hyperparams("proportional_hazards_glmnet")
+grids = list(glmnet = list(alpha = unique(glmnet_grid$alpha), lambda = unique(glmnet_grid$lambda)),
+             rf = list(mtry = unique(pipeML:::get_tune_grid("rf", cls_train)$mtry)),
+             xgb = list(nrounds = unique(xgb_grid$nrounds), max_depth = unique(xgb_grid$max_depth), eta = unique(xgb_grid$eta)),
+             coxnet = list(penalty = coxnet$penalty, mixture = coxnet$mixture))
+str(grids)
+```
+
+```{r}
+result_row = function(task, model, framework, cv, test, best) {
+  data.frame(Task = task, Model = model, Framework = framework, CV_mean = mean(cv, na.rm = TRUE),
+             CV_sd = sd(cv, na.rm = TRUE), Test = test, Best = best)
+}
+best_text = function(x) {
+  x = as.list(x)
+  paste(names(x), sapply(x, function(v) if (is.numeric(v)) signif(v, 3) else as.character(v)), sep = "=", collapse = ", ")
+}
+```
+
+pipeML
+```{r}
+pipeml_file = "../output/benchmark_pipeML/pipeML.csv"
+if (!file.exists(pipeml_file)) {
+  rows = data.frame()
+  for (m in c(GLMNET = "GLMNET", RF = "RF", XGBoost = "XGboost")) {
+    set.seed(seed)
+    res = train_models(cls_train[, cls_features], target_var = cls_train$target, task_type = "classification",
+                       positive_class = "1", metric = "AUROC", k_folds = k_folds, n_rep = n_rep, methods = m)
+    pred = compute_prediction(res, cls_test[, cls_features], cls_test$target)
+    rows = rbind(rows, result_row("Classification", names(which(c(GLMNET = "GLMNET", RF = "RF", XGBoost = "XGboost") == m)),
+                                  "pipeML", res$Model$resample$AUROC,
+                                  pred$Performance$Estimate[pred$Performance$Metric == "AUROC"], best_text(res$Model$bestTune)))
+  }
+  for (m in c("Cox PH" = "cox_ph_survival", "Penalized Cox" = "proportional_hazards_glmnet")) {
+    set.seed(seed)
+    res = train_models(surv_train[, surv_features], time_var = surv_train$time, event_var = surv_train$event,
+                       task_type = "survival", k_folds = k_folds, n_rep = n_rep, methods = m)
+    pred = compute_prediction(res, surv_test[, surv_features], time_var = surv_test$time, event_var = surv_test$event)
+    rows = rbind(rows, result_row("Survival", names(which(c("Cox PH" = "cox_ph_survival", "Penalized Cox" = "proportional_hazards_glmnet") == m)),
+                                  "pipeML", res$Model$resample$CINDEX,
+                                  pred$Performance$Estimate[pred$Performance$Metric == "CINDEX"],
+                                  if (is.null(res$Model$bestTune)) "" else best_text(res$Model$bestTune)))
+  }
+  write.csv(rows, pipeml_file, row.names = FALSE)
+}
+```
+
+tidymodels
+```{r}
+tm_file = "../output/benchmark_pipeML/tidymodels.csv"
+if (!file.exists(tm_file)) {
+  rows = data.frame()
+  tm_train = mutate(cls_train, target = factor(target, levels = c(1, 0))) # positive class first
+  tm_test = mutate(cls_test, target = factor(target, levels = c(1, 0)))
+  set.seed(seed)
+  folds = vfold_cv(tm_train, v = k_folds, repeats = n_rep, strata = target)
+  specs = list(
+    GLMNET = list(logistic_reg(penalty = tune(), mixture = tune()) %>% set_engine("glmnet"),
+                  tidyr::crossing(penalty = grids$glmnet$lambda, mixture = grids$glmnet$alpha)),
+    RF = list(rand_forest(mtry = tune(), trees = 500) %>% set_engine("randomForest") %>% set_mode("classification"),
+              data.frame(mtry = grids$rf$mtry)),
+    XGBoost = list(boost_tree(trees = tune(), tree_depth = tune(), learn_rate = tune(), loss_reduction = 0, min_n = 1,
+                              sample_size = 0.8) %>%
+                     set_engine("xgboost", counts = FALSE, colsample_bytree = 0.8) %>% set_mode("classification"),
+                   tidyr::crossing(trees = grids$xgb$nrounds, tree_depth = grids$xgb$max_depth, learn_rate = grids$xgb$eta)))
+  for (m in names(specs)) {
+    wf = workflow() %>% add_formula(target ~ .) %>% add_model(specs[[m]][[1]])
+    set.seed(seed)
+    tuned = tune_grid(wf, folds, grid = specs[[m]][[2]], metrics = metric_set(roc_auc))
+    best = select_best(tuned, metric = "roc_auc")
+    cv = collect_metrics(tuned, summarize = FALSE) %>% filter(.config == best$.config)
+    set.seed(seed)
+    final = fit(finalize_workflow(wf, best), tm_train)
+    test = roc_auc_vec(tm_test$target, predict(final, tm_test, type = "prob")$.pred_1)
+    rows = rbind(rows, result_row("Classification", m, "tidymodels", cv$.estimate, test, best_text(select(best, -.config))))
+  }
+  # Survival: Harrell's C-index of the predicted survival time
+  tm_strain = mutate(surv_train, surv = survival::Surv(time, event)) %>% select(-time, -event)
+  tm_stest = mutate(surv_test, surv = survival::Surv(time, event)) %>% select(-time, -event)
+  set.seed(seed)
+  sfolds = vfold_cv(mutate(tm_strain, event = surv_train$event), v = k_folds, repeats = n_rep, strata = event)
+  sfolds$splits = lapply(sfolds$splits, function(s) { s$data$event = NULL; s })
+  sspecs = list("Cox PH" = list(proportional_hazards() %>% set_engine("survival"), NULL),
+                "Penalized Cox" = list(proportional_hazards(penalty = tune(), mixture = tune()) %>% set_engine("glmnet"),
+                                       tidyr::crossing(penalty = grids$coxnet$penalty, mixture = grids$coxnet$mixture)))
+  for (m in names(sspecs)) {
+    wf = workflow() %>% add_formula(surv ~ .) %>% add_model(sspecs[[m]][[1]])
+    set.seed(seed)
+    if (is.null(sspecs[[m]][[2]])) {
+      tuned = fit_resamples(wf, sfolds, metrics = metric_set(concordance_survival))
+    } else {
+      tuned = tune_grid(wf, sfolds, grid = sspecs[[m]][[2]], metrics = metric_set(concordance_survival))
+    }
+    best = select_best(tuned, metric = "concordance_survival")
+    cv = collect_metrics(tuned, summarize = FALSE) %>% filter(.config == best$.config)
+    final = fit(finalize_workflow(wf, best), tm_strain)
+    test = concordance_survival_vec(tm_stest$surv, predict(final, tm_stest, type = "time")$.pred_time)
+    rows = rbind(rows, result_row("Survival", m, "tidymodels", cv$.estimate, test, best_text(select(best, -.config))))
+  }
+  write.csv(rows, tm_file, row.names = FALSE)
+}
+```
+
+H2O: grid search with 5-fold CV, repeated with 10 seeds; Cox PH by hand on the same kind of folds
+(h2o.coxph() has no CV)
+```{r}
+h2o_file = "../output/benchmark_pipeML/H2O.csv"
+if (!file.exists(h2o_file)) {
+  library(h2o)
+  h2o.init(nthreads = 2, max_mem_size = "4G")
+  h2o.no_progress()
+  rows = data.frame()
+  h2o_models = list(
+    GLMNET = list(algo = "glm", fixed = list(family = "binomial", lambda_search = FALSE, standardize = TRUE),
+                  hyper = list(alpha = grids$glmnet$alpha, lambda = grids$glmnet$lambda)),
+    RF = list(algo = "randomForest", fixed = list(ntrees = 500), hyper = list(mtries = grids$rf$mtry)),
+    XGBoost = list(algo = "xgboost", fixed = list(sample_rate = 0.8, col_sample_rate_per_tree = 0.8, min_rows = 1, gamma = 0),
+                   hyper = list(ntrees = grids$xgb$nrounds, max_depth = grids$xgb$max_depth, learn_rate = grids$xgb$eta)))
+  for (m in names(h2o_models)) {
+    h2o.removeAll()
+    tr = as.h2o(mutate(cls_train, target = factor(target)))
+    te = as.h2o(mutate(cls_test, target = factor(target)))
+    spec = h2o_models[[m]]
+    # AUROC of every configuration in each fold of each repeat
+    per_fold = data.frame()
+    for (r in 1:n_rep) {
+      g = do.call(h2o.grid, c(list(algorithm = spec$algo, x = cls_features, y = "target", training_frame = tr,
+                                   nfolds = k_folds, fold_assignment = "Stratified", seed = seed + r,
+                                   hyper_params = spec$hyper), spec$fixed))
+      for (id in g@model_ids) {
+        mod = h2o.getModel(id)
+        s = as.data.frame(mod@model$cross_validation_metrics_summary)
+        auc = as.numeric(s["auc", grep("^cv_", colnames(s))])
+        per_fold = rbind(per_fold, data.frame(Config = best_text(mod@allparameters[names(spec$hyper)]), AUROC = auc))
+      }
+    }
+    best = names(which.max(tapply(per_fold$AUROC, per_fold$Config, mean)))
+    best_params = lapply(strsplit(strsplit(best, ", ")[[1]], "="), function(p) as.numeric(p[2]))
+    names(best_params) = sapply(strsplit(strsplit(best, ", ")[[1]], "="), `[`, 1)
+    fn = switch(spec$algo, glm = h2o.glm, randomForest = h2o.randomForest, xgboost = h2o.xgboost)
+    final = do.call(fn, c(list(x = cls_features, y = "target", training_frame = tr, seed = seed), spec$fixed, best_params))
+    rows = rbind(rows, result_row("Classification", m, "H2O", per_fold$AUROC[per_fold$Config == best],
+                                  h2o.auc(h2o.performance(final, newdata = te)), best))
+  }
+  # Cox PH: 5-fold CV repeated 10 times (folds stratified by event), Harrell's C-index of the linear predictor
+  cindex = function(time, event, risk) survival::concordance(survival::Surv(time, event) ~ risk, reverse = TRUE)$concordance
+  cox_fit = function(train) h2o.coxph(x = surv_features, event_column = "event", stop_column = "time",
+                                      training_frame = as.h2o(train), ties = "efron")
+  cox_risk = function(fit, data) as.vector(h2o.predict(fit, as.h2o(data))$lp)
+  set.seed(seed)
+  sfolds = vfold_cv(surv_train, v = k_folds, repeats = n_rep, strata = event)
+  cv = sapply(sfolds$splits, function(s) {
+    val = rsample::assessment(s)
+    cindex(val$time, val$event, cox_risk(cox_fit(rsample::analysis(s)), val))
+  })
+  test = cindex(surv_test$time, surv_test$event, cox_risk(cox_fit(surv_train), surv_test))
+  rows = rbind(rows, result_row("Survival", "Cox PH", "H2O", cv, test, ""))
+  write.csv(rows, h2o_file, row.names = FALSE)
+  h2o.shutdown(prompt = FALSE)
+}
+```
+
+scikit-learn / scikit-survival (Python, conda environment `pipeml_benchmark`)
+```{r}
+sk_file = "../output/benchmark_pipeML/scikit-learn.csv"
+if (!file.exists(sk_file)) reticulate::use_python(path.expand("~/miniforge3/envs/pipeml_benchmark/bin/python"))
+```
+
+```{python, eval = !file.exists(sk_file)}
+import json
+import numpy as np
+import pandas as pd
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import roc_auc_score
+from sklearn.model_selection import GridSearchCV, RepeatedStratifiedKFold
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
+from sksurv.linear_model import CoxnetSurvivalAnalysis, CoxPHSurvivalAnalysis
+from sksurv.util import Surv
+from xgboost import XGBClassifier
+
+K, REP, SEED = int(r.k_folds), int(r.n_rep), int(r.seed)
+grid = {m: {p: list(np.atleast_1d(v)) for p, v in g.items()} for m, g in r.grids.items()}
+rows = []
+
+def best_cv(search):
+    i = search.best_index_
+    return np.array([search.cv_results_[f"split{j}_test_score"][i] for j in range(K * REP)]), search.best_params_
+
+# Classification
+X, y = r.cls_train.drop(columns="target").values, r.cls_train["target"].values
+X_test, y_test = r.cls_test.drop(columns="target").values, r.cls_test["target"].values
+n_fold_train = len(y) * (K - 1) / K  # glmnet lambda -> C = 1 / (n * lambda)
+models = {
+    "GLMNET": (Pipeline([("scale", StandardScaler()),
+                         ("model", LogisticRegression(penalty="elasticnet", solver="saga", max_iter=10000))]),
+               {"model__l1_ratio": grid["glmnet"]["alpha"],
+                "model__C": [1 / (n_fold_train * lam) for lam in grid["glmnet"]["lambda"]]}),
+    "RF": (RandomForestClassifier(n_estimators=500, random_state=SEED, n_jobs=2),
+           {"max_features": [int(m) for m in grid["rf"]["mtry"]]}),
+    "XGBoost": (XGBClassifier(subsample=0.8, colsample_bytree=0.8, min_child_weight=1, gamma=0, n_jobs=2,
+                              random_state=SEED, eval_metric="logloss"),
+                {"n_estimators": [int(n) for n in grid["xgb"]["nrounds"]], "max_depth": [int(d) for d in grid["xgb"]["max_depth"]],
+                 "learning_rate": grid["xgb"]["eta"]}),
+}
+cv = RepeatedStratifiedKFold(n_splits=K, n_repeats=REP, random_state=SEED)
+for name, (model, params) in models.items():
+    search = GridSearchCV(model, params, scoring="roc_auc", cv=cv, refit=True, n_jobs=1).fit(X, y)
+    scores, best = best_cv(search)
+    rows.append(dict(Task="Classification", Model=name, Framework="scikit-learn", CV_mean=scores.mean(),
+                     CV_sd=scores.std(ddof=1), Test=roc_auc_score(y_test, search.predict_proba(X_test)[:, 1]),
+                     Best=json.dumps(best)))
+
+# Survival (folds stratified by event)
+features = list(r.surv_features)
+X, X_test = r.surv_train[features].values, r.surv_test[features].values
+y = Surv.from_arrays(r.surv_train["event"].astype(bool), r.surv_train["time"])
+y_test = Surv.from_arrays(r.surv_test["event"].astype(bool), r.surv_test["time"])
+splits = list(RepeatedStratifiedKFold(n_splits=K, n_repeats=REP, random_state=SEED).split(X, r.surv_train["event"].values))
+surv_models = {
+    "Cox PH": (CoxPHSurvivalAnalysis(ties="efron"), {"alpha": [0]}),
+    # l1_ratio must be > 0 in scikit-survival: mixture 0 -> 1e-6
+    "Penalized Cox": (Pipeline([("scale", StandardScaler()),
+                                ("model", CoxnetSurvivalAnalysis(fit_baseline_model=False, max_iter=100000))]),
+                      {"model__l1_ratio": [max(m, 1e-6) for m in grid["coxnet"]["mixture"]],
+                       "model__alphas": [[p] for p in grid["coxnet"]["penalty"]]}),
+}
+for name, (model, params) in surv_models.items():
+    search = GridSearchCV(model, params, cv=splits, refit=True, n_jobs=1, error_score=np.nan).fit(X, y)
+    scores, best = best_cv(search)
+    rows.append(dict(Task="Survival", Model=name, Framework="scikit-learn", CV_mean=np.nanmean(scores),
+                     CV_sd=np.nanstd(scores, ddof=1), Test=search.score(X_test, y_test), Best=json.dumps(best, default=str)))
+
+pd.DataFrame(rows).to_csv(r.sk_file, index=False)
+```
+
+Results
+```{r}
+bench = bind_rows(lapply(c(pipeml_file, tm_file, h2o_file, sk_file), read.csv)) %>%
+  mutate(Framework = factor(Framework, levels = c("pipeML", "tidymodels", "H2O", "scikit-learn")),
+         Model = factor(Model, levels = c("GLMNET", "RF", "XGBoost", "Cox PH", "Penalized Cox"))) %>%
+  arrange(Task, Model, Framework)
+bench
+```
+
+Supplementary table: results and data splits
+```{r}
+splits = data.frame(Task = c("Classification", "Survival"), Dataset = c("Sonar (mlbench)", "lung (survival)"),
+                    Training = c(nrow(cls_train), nrow(surv_train)), Test = c(nrow(cls_test), nrow(surv_test)),
+                    Features = c(length(cls_features), length(surv_features)), CV = "5-fold, 10 repeats")
+openxlsx::write.xlsx(list(Benchmark = mutate(bench, across(c(CV_mean, CV_sd, Test), function(v) round(v, 3))),
+                          `Data splits` = splits),
+                     "../Supplementary_material/benchmark_pipeML/Supplementary_Table_4.xlsx", overwrite = TRUE)
+```
+
+CV estimate (mean +/- SD over the 50 resamples) and test-set performance
+```{r}
+plot_task = function(task, metric) {
+  d = bench %>% filter(Task == task)
+  d = rbind(data.frame(Model = d$Model, Framework = d$Framework, Set = "CV (training set)", Value = d$CV_mean, SD = d$CV_sd),
+            data.frame(Model = d$Model, Framework = d$Framework, Set = "Test set", Value = d$Test, SD = NA))
+  ggplot(d, aes(Framework, Value, fill = Set)) +
+    geom_col(position = position_dodge(0.8), width = 0.75) +
+    geom_errorbar(aes(ymin = Value - SD, ymax = Value + SD), position = position_dodge(0.8), width = 0.25, na.rm = TRUE) +
+    geom_hline(yintercept = 0.5, linetype = "dashed", colour = "grey40") +
+    facet_wrap(~ Model, nrow = 1) +
+    scale_fill_manual(values = SET_COLORS) +
+    coord_cartesian(ylim = c(0, 1)) +
+    labs(x = NULL, y = metric, fill = NULL) +
+    theme_bw() +
+    theme(legend.position = "top", axis.text.x = element_text(angle = 30, hjust = 1))
+}
+```
+
+```{r Benchmark_classification, fig.width = 9, fig.height = 3.8}
+plot_task("Classification", "AUROC")
+```
+
+```{r Benchmark_survival, fig.width = 6.5, fig.height = 3.8}
+plot_task("Survival", "C-index")
+```

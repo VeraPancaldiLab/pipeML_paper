@@ -1,0 +1,4 @@
+"Citation","Data","Leak_step","Metric","Published","Leakage_free"
+"van 't Veer et al. Nature 2002","Breast cancer, 78 tumours, microarray (1 cohort)","Genes selected with the outcome of all samples, then LOOCV","Accuracy",0.83,0.58
+"Wang et al. Genes 2020","Melanoma, anti-PD-1, RNA-seq (Riaz for training, Hugo for testing)","Genes kept by their single-gene AUROC in the cohort then used to train and test the model (Hugo)","AUROC",0.75,0.48
+"Chen et al. J Exp Clin Cancer Res 2024 (LM.SIG)","Pan-cancer immunotherapy, RNA-seq (Braun RCC, Mariathasan UC, Liu, Gide, Riaz SKCM; n = 772)","ComBat on all merged cohorts before the 8:2 split","AUROC",0.73,0.57

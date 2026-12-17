@@ -1,0 +1,7 @@
+"N_models","Framework","WGCNA_builds","Runtime_min"
+1,"pipeML",6,1.98171666666667
+1,"tidymodels",6,3.24321666666668
+2,"pipeML",6,2.06913333333332
+2,"tidymodels",11,5.27820000000002
+3,"pipeML",6,2.85215000000001
+3,"tidymodels",16,8.1732

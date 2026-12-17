@@ -1,0 +1,148 @@
+---
+title: "R7 - Joint tuning of WGCNA parameters with and without leakage"
+author: "Marcelo Hurtado"
+output: html_document
+knit: (function(input, ...) rmarkdown::render(input, output_dir = tempdir()))
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(fig.path = "../Results/hyperparam_tuning/", dev = "ragg_png", dpi = 300, message = FALSE, warning = FALSE)
+dir.create("../Results/hyperparam_tuning", showWarnings = FALSE, recursive = TRUE)
+dir.create("../output/hyperparam_tuning", showWarnings = FALSE, recursive = TRUE)
+```
+
+Does leakage change which WGCNA parameters are selected? Six-cohort LODO (inner leave-one-cohort-out, 16 default
+models), WGCNA power x minimum module size (16 configurations).
+
+- Leakage-free: the configurations tuned jointly with the models inside each inner fold.
+- Leakage: each configuration learned once on the five training cohorts before the inner CV, as when WGCNA settings
+  are tried on the whole dataset and the best CV is kept.
+
+One result file per held-out cohort in `output/hyperparam_tuning/` (existing files are skipped). Sequential: one WGCNA run on ~300
+patients takes 2-2.6 GB.
+
+```{r}
+library(pipeML)
+library(dplyr)
+source("functions.R")
+power = c(6, 8, 10, 12)
+min_module = c(10, 30, 50, 100)
+```
+
+```{r}
+load("../input/dataInput_Melanoma.RData")
+x = t(counts)
+y = traitData[rownames(x), "Response"]
+cohort = traitData[rownames(x), "Cohort"]
+```
+
+Run
+```{r}
+for (co in unique(cohort)) {
+  f = paste0("../output/hyperparam_tuning/Tuning_WGCNA_LODO_", co, ".rds")
+  if (file.exists(f)) next
+  tr = cohort != co
+  fit = function(features, custom = NULL) {
+    set.seed(123)
+    train_models(features, target_var = y[tr], task_type = "classification", positive_class = "R", metric = "AUROC",
+                 batch_var = cohort[tr], inner_cv = "leave_one_cohort_out", custom_features = custom, impute = "median")
+  }
+  held_out = function(pm) as.data.frame(pm$Summary[, c("Model", "Selected", "CV_AUROC", "Test_AUROC")])
+  all_results = function(res) bind_rows(lapply(names(res$ML_Models), function(m) {
+    r = as.data.frame(res$ML_Models[[m]]$results)
+    r[] = lapply(r, function(v) if (is.factor(v) || is.logical(v)) as.character(v) else v)
+    cbind(Model = m, r)
+  }))
+  # Leakage-free
+  res = fit(x[tr, ], prepare_wgcna_folds(tunable = list(power = power, min_module_size = min_module)))
+  set.seed(123)
+  pm = compute_prediction_models(res, x[!tr, ], y[!tr])
+  free = list(grid = all_results(res),
+              wgcna = res$Custom_output$Parameters, summary = held_out(pm))
+  # Leakage
+  leaky = list()
+  for (pw in power) {
+    for (mm in min_module) {
+      ff = prepare_wgcna_folds(power = pw, min_module_size = mm)
+      learned = learn_features(ff, x[tr, ], y[tr], "R")
+      res = fit(learned$features)
+      set.seed(123)
+      pm = compute_prediction_models(res, ff$test(learned$fitted, x[!tr, ]), y[!tr])
+      leaky[[paste(pw, mm)]] = list(power = pw, min_module_size = mm, N_modules = ncol(learned$features),
+                                    grid = all_results(res),
+                                    summary = held_out(pm))
+    }
+  }
+  saveRDS(list(Cohort = co, leak_free = free, leaky_train = leaky), f)
+}
+```
+
+Best CV AUROC of each configuration (over models and settings) in both arms, and the held-out AUROC of the selected
+model
+```{r}
+runs = lapply(paste0("../output/hyperparam_tuning/Tuning_WGCNA_LODO_", unique(cohort), ".rds"), readRDS)
+configs = bind_rows(lapply(runs, function(r) {
+  free = r$leak_free$grid %>% group_by(power, min_module_size) %>%
+    summarise(Free_CV = max(Mean_AUROC), Free_model = Model[which.max(Mean_AUROC)], .groups = "drop")
+  leaky = bind_rows(lapply(r$leaky_train, function(l) {
+    data.frame(power = l$power, min_module_size = l$min_module_size, Modules = l$N_modules,
+               Leaky_CV = max(l$grid$Mean_AUROC), Leaky_model = l$summary$Model[l$summary$Selected],
+               Leaky_held_out = l$summary$Test_AUROC[l$summary$Selected])
+  }))
+  sel = r$leak_free$wgcna
+  free %>% left_join(leaky, by = c("power", "min_module_size")) %>%
+    mutate(Cohort = r$Cohort,
+           Free_selected = power == sel$power & min_module_size == sel$min_module_size,
+           Free_held_out = ifelse(Free_selected, r$leak_free$summary$Test_AUROC[r$leak_free$summary$Selected], NA),
+           Leaky_selected = seq_along(Leaky_CV) == which.max(Leaky_CV))
+}))
+configs %>% group_by(Cohort) %>% summarise(Mean_CV_difference = mean(Leaky_CV - Free_CV))
+```
+
+Configuration and held-out AUROC selected in each arm
+```{r}
+selected = configs %>% group_by(Cohort) %>%
+  summarise(`Leakage-free: configuration` = paste0("power ", power[Free_selected], ", min. module ", min_module_size[Free_selected]),
+            `Leakage-free: model` = Free_model[Free_selected],
+            `Leakage-free: CV AUROC` = Free_CV[Free_selected],
+            `Leakage-free: held-out AUROC` = Free_held_out[Free_selected],
+            `Leakage: configuration` = paste0("power ", power[Leaky_selected], ", min. module ", min_module_size[Leaky_selected]),
+            `Leakage: model` = Leaky_model[Leaky_selected],
+            `Leakage: CV AUROC` = Leaky_CV[Leaky_selected],
+            `Leakage: held-out AUROC` = Leaky_held_out[Leaky_selected],
+            `Leakage-free CV AUROC of the leakage choice` = Free_CV[Leaky_selected]) %>%
+  mutate(`Same configuration` = `Leakage-free: configuration` == `Leakage: configuration`)
+selected
+```
+
+CV AUROC of each WGCNA configuration (circles: configuration selected in each arm)
+```{r CV_AUROC_per_WGCNA_configuration, fig.width = 9, fig.height = 5.5}
+d = bind_rows(transmute(configs, Cohort, power, min_module_size, Arm = "Leakage-free", CV = Free_CV, Selected = Free_selected),
+              transmute(configs, Cohort, power, min_module_size, Arm = "Leakage", CV = Leaky_CV, Selected = Leaky_selected)) %>%
+  arrange(power, min_module_size) %>%
+  mutate(Configuration = factor(paste(power, min_module_size, sep = "/"), unique(paste(power, min_module_size, sep = "/"))),
+         Arm = factor(Arm, c("Leakage-free", "Leakage")))
+ggplot(d, aes(Configuration, CV, colour = Arm, group = Arm)) +
+  geom_line(linewidth = 0.4) +
+  geom_point(size = 1.2) +
+  geom_point(data = filter(d, Selected), shape = 21, size = 3.5, stroke = 0.8, fill = NA) +
+  facet_wrap(~ Cohort, nrow = 2) +
+  scale_colour_manual(values = ARM_COLORS) +
+  labs(x = "WGCNA configuration (power / minimum module size)", y = "Best CV AUROC", colour = NULL) +
+  theme_paper(grid = "y") +
+  theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1, size = 7))
+```
+
+Supplementary table
+```{r}
+per_config = configs %>%
+  transmute(`Held-out cohort` = Cohort, Power = power, `Minimum module size` = min_module_size,
+            `Modules (five training cohorts)` = Modules,
+            `Leakage-free: best model` = Free_model, `Leakage-free: CV AUROC` = round(Free_CV, 3),
+            `Leakage-free: selected` = Free_selected,
+            `Leakage: best model` = Leaky_model, `Leakage: CV AUROC` = round(Leaky_CV, 3),
+            `Leakage: held-out AUROC` = round(Leaky_held_out, 3), `Leakage: selected` = Leaky_selected)
+openxlsx::write.xlsx(list(`Selected` = mutate(selected, across(where(is.double), function(v) round(v, 3))),
+                          `Per configuration` = per_config),
+                     "../Supplementary_material/hyperparam_tuning/Supplementary_Table_7.xlsx", overwrite = TRUE)
+```
