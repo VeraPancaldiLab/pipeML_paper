@@ -36,7 +36,7 @@ row = function(dataset, cancer, data, outcome, positive, negative, source, resul
              check.names = FALSE)
 }
 melanoma_source = c(Gide = "Gide et al. 2019 (PRJEB23709)", Hugo = "Hugo et al. 2016 (GSE78220)",
-                    Liu = "Liu et al. 2019 (dbGaP phs000452)", MGH = "Auslander et al. 2018 (GSE115821)",
+                    Liu = "Liu et al. 2019 (dbGaP phs000452)", MGH = "Freeman et al. 2022 (dbGaP phs002683.v1.p1)",
                     Riaz = "Riaz et al. 2017 (GSE91061)", Van_allen = "Van Allen et al. 2015 (dbGaP phs000452)")
 melanoma = bind_rows(lapply(names(melanoma_source), function(co) {
   r = traitData$Response[traitData$Cohort == co]
